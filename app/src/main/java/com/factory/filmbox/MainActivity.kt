@@ -80,7 +80,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -338,9 +340,11 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
         screen = Screen.Home
     }
 
+    var beforePlay by remember { mutableStateOf<Screen>(Screen.Home) }
+    LaunchedEffect(screen) { if (screen !is Screen.Play) beforePlay = screen }
     val current = screen
     if (current is Screen.Play) {
-        PlayerScreen(current.request, store, isTv) { screen = Screen.Home }
+        PlayerScreen(current.request, store, isTv) { screen = beforePlay }
         return
     }
 
@@ -356,7 +360,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
             ) {
                 Text("影视盒子", fontSize = if (isTv) 26.sp else 20.sp, fontWeight = FontWeight.Bold,
                     color = Color(0xFFF5B544))
-                Text(if (isTv) "TV版 v1.3" else "v1.3", fontSize = 12.sp,
+                Text(if (isTv) "TV版 v1.4" else "v1.3", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 Spacer(Modifier.height(12.dp))
                 val firstNavFocus = remember { FocusRequester() }
@@ -378,7 +382,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                 ) {
                     Text("影视盒子", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
                     Spacer(Modifier.width(8.dp))
-                    Text("v1.3", fontSize = 12.sp,
+                    Text("v1.4", fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
@@ -589,22 +593,41 @@ fun Poster(url: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
+fun SectionTitle(text: String, sub: String = "") {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.width(4.dp).height(20.dp).clip(RoundedCornerShape(2.dp))
+            .background(Color(0xFFF5B544)))
+        Spacer(Modifier.width(8.dp))
+        Text(text, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        if (sub.isNotBlank()) {
+            Spacer(Modifier.width(8.dp))
+            Text(sub, fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
+        }
+    }
+}
+
+@Composable
 fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.06f else 1f, label = "posterFocus")
+    val scale by animateFloatAsState(if (focused) 1.08f else 1f, label = "posterFocus")
     Column(
-        Modifier.scale(scale).clip(RoundedCornerShape(10.dp))
+        Modifier.scale(scale)
+            .shadow(if (focused) 18.dp else 6.dp, RoundedCornerShape(12.dp),
+                ambientColor = Color(0xFFF5B544), spotColor = Color(0xFFF5B544))
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surface)
             .border(
                 if (focused) 3.dp else 0.dp,
                 if (focused) Color(0xFFF5B544) else Color.Transparent,
-                RoundedCornerShape(10.dp)
+                RoundedCornerShape(12.dp)
             )
             .onFocusChanged { focused = it.isFocused }
             .clickable { onClick() }
             .padding(4.dp)
     ) {
         Box {
-            Poster(vod.pic, Modifier.fillMaxWidth().aspectRatio(0.72f).clip(RoundedCornerShape(8.dp)))
+            Poster(vod.pic, Modifier.fillMaxWidth().aspectRatio(0.72f).clip(RoundedCornerShape(10.dp)))
             if (vod.remarks.isNotBlank()) {
                 Text(
                     vod.remarks, fontSize = 11.sp, color = Color.White, maxLines = 1,
@@ -612,6 +635,13 @@ fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
                         .background(Color(0xB3000000), RoundedCornerShape(4.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 )
+            }
+            if (vod.score.isNotBlank() && vod.score != "0" && vod.score != "0.0") {
+                Text("★ " + vod.score, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                    color = Color(0xFF1A1405), maxLines = 1,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                        .background(Color(0xFFF5B544), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp))
             }
         }
         Text(vod.name, fontSize = if (isTv) 16.sp else 14.sp, maxLines = 2,
@@ -691,6 +721,9 @@ fun HomeScreen(
     var homeVods by remember { mutableStateOf<List<Vod>>(emptyList()) }
     var homeCat by remember { mutableStateOf<String?>(null) }
     var homeLoading by remember { mutableStateOf(false) }
+    var filterType by remember { mutableStateOf<String?>(null) }
+    var filterYear by remember { mutableStateOf<String?>(null) }
+    var filterRegion by remember { mutableStateOf<String?>(null) }
     var homeError by remember { mutableStateOf<String?>(null) }
     fun loadHomeContent(site: Site, autoTry: Int = 0) {
         currentSite = site
@@ -760,7 +793,14 @@ fun HomeScreen(
         if (site != null && site.key != currentSite?.key || homeVods.isEmpty() && site != null)
             loadHomeContent(site)
     }
-    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    LazyColumn(
+        Modifier.fillMaxSize()
+            .background(Brush.verticalGradient(listOf(
+                MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+                MaterialTheme.colorScheme.background,
+                MaterialTheme.colorScheme.background)))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
@@ -847,6 +887,49 @@ fun HomeScreen(
                     }
                 }
             }
+            if (homeVods.isNotEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            item { Chip("类型：全部", selected = filterType == null) { filterType = null } }
+                            items(listOf("动作", "战争", "动画", "喜剧", "爱情", "科幻", "悬疑", "剧情", "犯罪", "纪录")) { t ->
+                                Chip(t + "片", selected = filterType == t) {
+                                    filterType = if (filterType == t) null else t
+                                    // 源站有对应分类就走源分类，没有就本地过滤
+                                    val cat = homeCats.firstOrNull { t in it.name }
+                                    if (cat != null && filterType != null) loadHomeCategory(cat)
+                                }
+                            }
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            item { Chip("年份：全部", selected = filterYear == null) { filterYear = null } }
+                            items(listOf("2026", "2025", "2024", "2023", "2022", "2021", "2020", "2019", "更早")) { y ->
+                                Chip(y, selected = filterYear == y) {
+                                    filterYear = if (filterYear == y) null else y
+                                }
+                            }
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            item { Chip("地区：全部", selected = filterRegion == null) { filterRegion = null } }
+                            items(listOf("中国", "大陆", "香港", "台湾", "美国", "韩国", "日本", "印度", "英国", "法国", "泰国")) { r ->
+                                Chip(r, selected = filterRegion == r) {
+                                    filterRegion = if (filterRegion == r) null else r
+                                }
+                            }
+                        }
+                        if (filterType != null || filterYear != null || filterRegion != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("筛选：${listOfNotNull(filterType?.plus("片"), filterYear, filterRegion).joinToString(" · ")}（年份/地区为当前已加载内容本地筛选）",
+                                    fontSize = 12.sp, modifier = Modifier.weight(1f),
+                                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+                                Chip("清除筛选") {
+                                    filterType = null; filterYear = null; filterRegion = null
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             when {
                 homeLoading -> item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -877,6 +960,63 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
                 }
                 else -> {
+                    val shownVods = homeVods.filter { v ->
+                        (filterType == null || filterType!! in v.typeName || filterType!! in v.name) &&
+                        (filterYear == null || if (filterYear == "更早")
+                            (v.year.toIntOrNull() ?: 9999) < 2019 else v.year == filterYear) &&
+                        (filterRegion == null || filterRegion!! in v.area)
+                    }
+                    val hero = homeVods.firstOrNull { it.pic.isNotBlank() }
+                    if (hero != null && homeCat == null && filterType == null &&
+                        filterYear == null && filterRegion == null) {
+                        item {
+                            Box(
+                                Modifier.fillMaxWidth()
+                                    .height(if (isTv) 300.dp else 210.dp)
+                                    .shadow(14.dp, RoundedCornerShape(18.dp))
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable { onVod(currentSite!!, hero) }
+                            ) {
+                                Poster(hero.pic, Modifier.fillMaxSize())
+                                Box(Modifier.fillMaxSize().background(
+                                    Brush.verticalGradient(listOf(
+                                        Color.Transparent, Color(0xE6000000)))))
+                                Column(Modifier.align(Alignment.BottomStart).padding(18.dp)) {
+                                    Text("今日推荐", fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                                        color = Color(0xFFF5B544))
+                                    Text(hero.name, fontSize = if (isTv) 32.sp else 24.sp,
+                                        fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis)
+                                    val meta = listOf(
+                                        if (hero.score.isNotBlank() && hero.score != "0") "★ " + hero.score else "",
+                                        hero.year, hero.area, hero.typeName, hero.remarks
+                                    ).filter { it.isNotBlank() }.joinToString(" · ")
+                                    if (meta.isNotBlank()) Text(meta, fontSize = 13.sp,
+                                        color = Color(0xFFDDDDDD), maxLines = 1)
+                                    Spacer(Modifier.height(10.dp))
+                                    Box(Modifier.clip(RoundedCornerShape(20.dp))
+                                        .background(Color(0xFFF5B544))
+                                        .clickable { onVod(currentSite!!, hero) }
+                                        .padding(horizontal = 18.dp, vertical = 9.dp)) {
+                                        Text("▶ 立即播放", fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF1A1405))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        SectionTitle(
+                            homeCats.firstOrNull { it.id == homeCat }?.name ?: "热门推荐",
+                            currentSite!!.name + " · " + shownVods.size + " 部")
+                    }
+                    if (shownVods.isEmpty()) {
+                        item {
+                            Text("当前已加载内容里没有符合筛选的片，换个分类加载更多，或清除筛选。",
+                                fontSize = 14.sp,
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+                        }
+                    }
                     item {
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(posterMinDp(isTv)),
@@ -884,7 +1024,7 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            items(homeVods, key = { it.id + it.name }) { vod ->
+                            items(shownVods, key = { it.id + it.name }) { vod ->
                                 VodCard(vod, isTv) { onVod(currentSite!!, vod) }
                             }
                         }
@@ -893,7 +1033,7 @@ fun HomeScreen(
             }
         }
         if (history.isNotEmpty()) {
-            item { Text("继续观看", fontSize = 18.sp, fontWeight = FontWeight.Bold) }
+            item { SectionTitle("继续观看", "接着上次进度看") }
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(history.take(20)) { item ->
@@ -1161,6 +1301,22 @@ fun SearchScreen(
     }
 }
 
+/** 解析地址与详情缓存：返回详情再进同一集不重新解析（30 分钟内） */
+object PlayCache {
+    private val resolved = mutableMapOf<String, Triple<String, Map<String, String>, Long>>()
+    private val details = mutableMapOf<String, Vod>()
+    fun getResolved(key: String): Pair<String, Map<String, String>>? {
+        val v = resolved[key] ?: return null
+        if (System.currentTimeMillis() - v.third > 30 * 60_000) { resolved.remove(key); return null }
+        return v.first to v.second
+    }
+    fun putResolved(key: String, url: String, headers: Map<String, String>) {
+        resolved[key] = Triple(url, headers, System.currentTimeMillis())
+    }
+    fun getDetail(key: String): Vod? = details[key]
+    fun putDetail(key: String, vod: Vod) { details[key] = vod }
+}
+
 @Composable
 fun DetailScreen(
     isTv: Boolean, site: Site, initial: Vod, store: Store, spider: String,
@@ -1175,10 +1331,13 @@ fun DetailScreen(
     val context = LocalContext.current
 
     LaunchedEffect(initial.id) {
-        if (initial.playUrl.isBlank()) {
+        val cachedDetail = PlayCache.getDetail(site.key + "|" + initial.id)
+        if (cachedDetail != null) { vod = cachedDetail; loading = false }
+        else if (initial.playUrl.isBlank()) {
             loading = true
             try {
                 vod = withContext(Dispatchers.IO) { CmsApi.detail(site, initial.id, spider) }
+                PlayCache.putDetail(site.key + "|" + initial.id, vod)
             } catch (e: Exception) {
                 error = e.message ?: "详情加载失败"
             } finally { loading = false }
@@ -1190,12 +1349,19 @@ fun DetailScreen(
     var resolving by remember { mutableStateOf(false) }
     fun playEpisode(eps: List<Pair<String, String>>, idx: Int, startMs: Long, flag: String) {
         val ep = eps.getOrNull(idx) ?: return
+        val cacheKey = site.key + "|" + flag + "|" + ep.second
+        PlayCache.getResolved(cacheKey)?.let { (url, headers) ->
+            val resolved = eps.mapIndexed { i, e -> if (i == idx) e.first to url else e }
+            onPlay(playRequest(site, vod, resolved, idx, startMs, store).copy(headers = headers))
+            return
+        }
         resolving = true; error = null
         scope.launch {
             try {
                 val (url, headers) = withContext(Dispatchers.IO) {
                     CmsApi.playUrl(site, spider, flag, ep.second, parses)
                 }
+                PlayCache.putResolved(cacheKey, url, headers)
                 val resolved = eps.mapIndexed { i, e -> if (i == idx) e.first to url else e }
                 onPlay(playRequest(site, vod, resolved, idx, startMs, store)
                     .copy(headers = headers))
@@ -1211,6 +1377,7 @@ fun DetailScreen(
                             CmsApi.playUrl(site, spider, line.first, alt.second, parses)
                         }
                     }.getOrNull() ?: continue
+                    PlayCache.putResolved(site.key + "|" + line.first + "|" + alt.second, r.first, r.second)
                     val resolved = line.second.mapIndexed { i, e2 ->
                         if (e2 == alt) e2.first to r.first else e2
                     }
@@ -1938,7 +2105,7 @@ fun SettingsScreen(
             }
         }
         item {
-            Text("影视盒子 v1.3 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
+            Text("影视盒子 v1.4 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
         }

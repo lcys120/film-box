@@ -90,6 +90,14 @@ data class PlayRequest(
     val onProgress: (episodeIndex: Int, positionMs: Long) -> Unit = { _, _ -> }
 )
 
+/** 播放器实例跨页面复用：返回详情不释放、不丢缓冲，重进同一集直接续播 */
+object PlayerHolder {
+    var player: ExoPlayer? = null
+    var url: String = ""
+    var softDecode: Boolean = false
+    var positionMs: Long = 0
+}
+
 /**
  * Full-screen player: Media3 ExoPlayer (HLS + progressive), speed control,
  * episode/channel switching, resume position, D-pad channel change on TV.
@@ -140,6 +148,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     var castMsg by remember { mutableStateOf<String?>(null) }
 
     val player = remember(playerGen) {
+        PlayerHolder.player?.takeIf { PlayerHolder.softDecode == softDecode }?.let { return@remember it }
+        PlayerHolder.player?.release(); PlayerHolder.player = null; PlayerHolder.url = ""
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
@@ -147,10 +157,13 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             .setReadTimeoutMs(30000)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                store.bufferSeconds * 1000,
-                (store.bufferSeconds * 2).coerceAtLeast(60) * 1000,
+                maxOf(store.bufferSeconds, 60) * 1000,
+                maxOf(store.bufferSeconds * 3, 180) * 1000,
                 2500, 5000
             )
+            // 保留已播缓冲：回退/拖回已缓冲区间直接播，不重新加载
+            .setBackBuffer(120_000, true)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         val renderers = DefaultRenderersFactory(context)
             .setEnableDecoderFallback(true)
@@ -172,17 +185,36 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                 }
             })
         }
-        ExoPlayer.Builder(context, renderers)
+        ExoPlayer.Builder(context.applicationContext, renderers)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .setLoadControl(loadControl)
-            .build()
+            .build().also {
+                PlayerHolder.player = it
+                PlayerHolder.softDecode = softDecode
+            }
     }
 
-    fun playAt(i: Int, resumeMs: Long = 0) {
+    fun playAt(i: Int, resumeMs: Long = 0, force: Boolean = false) {
         if (request.episodes.isEmpty()) return
         index = i.coerceIn(0, request.episodes.size - 1)
-        error = null; retriedAlt = false
+        error = null
         val url = request.episodes[index].second
+        // 同一集/同一台且播放器还在：不重新解析、不重新 prepare，保留缓冲直接续播
+        if (!force && url.isNotBlank() && url == PlayerHolder.url &&
+            player.currentMediaItem != null &&
+            player.playbackState != Player.STATE_IDLE &&
+            player.playbackState != Player.STATE_ENDED
+        ) {
+            retriedAlt = false
+            player.setPlaybackSpeed(speed)
+            if (!request.isLive && resumeMs > 3000 &&
+                kotlin.math.abs(player.currentPosition - resumeMs) > 10_000
+            ) player.seekTo(resumeMs)
+            player.playWhenReady = true
+            playing = true
+            return
+        }
+        retriedAlt = false
         val item = MediaItem.fromUri(url)
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
@@ -202,6 +234,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         } else {
             DefaultMediaSourceFactory(httpFactory).createMediaSource(item)
         }
+        PlayerHolder.url = url
         player.setMediaSource(source)
         player.setPlaybackSpeed(speed)
         player.prepare()
@@ -273,7 +306,13 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         onDispose {
             request.onProgress(index, player.currentPosition.coerceAtLeast(0))
             player.removeListener(listener)
-            player.release()
+            if (PlayerHolder.player === player) {
+                // 返回不销毁：暂停保留实例与缓冲，重进同一集续播不重新加载
+                PlayerHolder.positionMs = player.currentPosition.coerceAtLeast(0)
+                player.pause()
+            } else {
+                player.release()
+            }
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             @Suppress("DEPRECATION")
             activity?.window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
@@ -395,7 +434,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             ) {
                 Text(error!!, color = Color.White, fontSize = 16.sp)
                 Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ControlChip("重试") { playAt(index, positionMs) }
+                    ControlChip("重试") { playAt(index, positionMs, force = true) }
                     if (index < request.episodes.size - 1) ControlChip("下一集/台") { playAt(index + 1) }
                     ControlChip("返回") { onBack() }
                 }

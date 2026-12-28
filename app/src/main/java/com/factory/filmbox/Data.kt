@@ -59,7 +59,8 @@ data class Vod(
     val director: String = "",
     val content: String = "",
     val playFrom: String = "",
-    val playUrl: String = ""
+    val playUrl: String = "",
+    val score: String = ""
 ) {
     /** Episodes grouped by playback line: line name -> [(episode name, url)] */
     fun episodeLines(): List<Pair<String, List<Pair<String, String>>>> {
@@ -359,7 +360,8 @@ object CmsApi {
         director = o.optString("vod_director").trim(),
         content = o.optString("vod_content").replace(Regex("<[^>]+>"), "").trim(),
         playFrom = firstField(o, "vod_play_from", "play_from"),
-        playUrl = firstField(o, "vod_play_url", "play_url")
+        playUrl = firstField(o, "vod_play_url", "play_url"),
+        score = firstField(o, "vod_score", "score", "vod_douban_score")
     )
 
     fun parseList(json: JSONObject, base: String = ""): Pair<List<Category>, List<Vod>> {
@@ -513,7 +515,8 @@ object XmlCms {
                     director = tag(b, "director"),
                     content = tag(b, "des").replace(Regex("<[^>]+>"), ""),
                     playFrom = dd.joinToString("$$$") { it.groupValues[1] },
-                    playUrl = dd.joinToString("$$$") { it.groupValues[2].trim() }
+                    playUrl = dd.joinToString("$$$") { it.groupValues[2].trim() },
+                    score = tag(b, "score")
                 )
             }.filter { it.name.isNotBlank() }.toList()
         return cats to vods
