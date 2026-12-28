@@ -523,6 +523,10 @@ class Store(context: Context) {
         get() = prefs.getString("config_urls", "")!!.split("\n").filter { it.isNotBlank() }
         set(v) = prefs.edit().putString("config_urls", v.distinct().joinToString("\n")).apply()
 
+    var lastSiteKey: String
+        get() = prefs.getString("last_site", "") ?: ""
+        set(v) = prefs.edit().putString("last_site", v).apply()
+
     var activeConfigUrl: String
         get() = prefs.getString("active_config", "") ?: ""
         set(v) = prefs.edit().putString("active_config", v).apply()
@@ -617,6 +621,42 @@ class Store(context: Context) {
     }
 
     fun clearHistory() = writeArray("history", JSONArray())
+    fun clearFavorites() = writeArray("favorites", JSONArray())
+
+    // 已删站点（按配置区分，持久保存，设置里可恢复）
+    fun hiddenSites(): List<HiddenSite> =
+        prefs.getString("hidden_sites", "")!!.split("\n").filter { it.isNotBlank() }
+            .mapNotNull { line ->
+                val p = line.split("\t")
+                if (p.size >= 3) HiddenSite(p[0], p[1], p[2]) else null
+            }
+    fun hiddenSiteKeys(configUrl: String): Set<String> =
+        hiddenSites().filter { it.configUrl == configUrl }.map { it.siteKey }.toSet()
+    private fun saveHidden(list: List<HiddenSite>) = prefs.edit().putString(
+        "hidden_sites",
+        list.distinctBy { it.configUrl + "|" + it.siteKey }
+            .joinToString("\n") { "${it.configUrl}\t${it.siteKey}\t${it.siteName}" }
+    ).apply()
+    fun hideSite(configUrl: String, siteKey: String, siteName: String) =
+        saveHidden(hiddenSites() + HiddenSite(configUrl, siteKey, siteName))
+    fun restoreSite(configUrl: String, siteKey: String) =
+        saveHidden(hiddenSites().filterNot { it.configUrl == configUrl && it.siteKey == siteKey })
+    fun restoreAllSites() = saveHidden(emptyList())
+
+    // 站点健康状态（成功保留在前，失败不占首页，设置里标状态）
+    fun siteHealth(configUrl: String): Map<String, Long> =
+        prefs.getString("site_health", "")!!.split("\n").filter { it.isNotBlank() }
+            .mapNotNull { line ->
+                val p = line.split("\t")
+                if (p.size >= 3 && p[0] == configUrl) p[1] to (p[2].toLongOrNull() ?: -1L)
+                else null
+            }.toMap()
+    fun saveSiteHealth(configUrl: String, key: String, ms: Long) {
+        val others = prefs.getString("site_health", "")!!.split("\n")
+            .filter { it.isNotBlank() && !it.startsWith("$configUrl\t$key\t") }
+        prefs.edit().putString("site_health",
+            (others + "$configUrl\t$key\t$ms").joinToString("\n")).apply()
+    }
     fun removeFavorite(siteKey: String, vodId: String) {
         val list = favorites().filterNot { it.siteKey == siteKey && it.vodId == vodId }
         writeArray("favorites", JSONArray().apply { list.forEach { put(itemJson(it)) } })
@@ -626,6 +666,8 @@ class Store(context: Context) {
 // ------------------------- source list (多仓为主) -------------------------
 
 data class SourceEntry(val name: String, val url: String, val multi: Boolean)
+
+data class HiddenSite(val configUrl: String, val siteKey: String, val siteName: String)
 
 /** Parse a pasted/file source list: "名称 URL" per line, section headers
  *  containing 多仓 mark following entries as multi-warehouse. */

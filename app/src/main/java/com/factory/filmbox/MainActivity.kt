@@ -48,6 +48,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -174,7 +175,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
     var message by remember { mutableStateOf<String?>(null) }
     var warehouses by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
 
-    fun loadConfig(url: String, save: Boolean = true) {
+    fun loadConfig(url: String, save: Boolean = true, pendingEntries: List<SourceEntry> = emptyList()) {
         if (url.isBlank()) return
         loading = true; message = null
         scope.launch {
@@ -186,18 +187,26 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                 if (save) {
                     store.configUrls = (listOf(url) + store.configUrls).distinct()
                     store.activeConfigUrl = url
+                    // 成功才保存：待保存的源列表这时才写入
+                    var merged = (pendingEntries + store.sourceEntries).distinctBy { it.url }
+                        .sortedWith(compareByDescending<SourceEntry> { it.multi })
+                    if (merged.none { it.url == url }) {
+                        merged = merged + SourceEntry(parsed.name.ifBlank { "我的配置" }, url, false)
+                    }
+                    store.sourceEntries = merged
                 }
                 message = "配置已导入：${parsed.sites.size} 个站点 · ${parsed.lives.size} 个直播源"
                 screen = Screen.Home
             } catch (e: MultiWarehouseException) {
+                // 多仓还没选仓库，不保存；选的仓库导入成功后才保存整份仓库列表
                 warehouses = e.warehouses
-                val entries = e.warehouses.map { (n, u) -> SourceEntry(n, u, true) }
-                store.sourceEntries = (entries + store.sourceEntries).distinctBy { it.url }
-                message = e.message + "（已存入源列表，多仓在前，随时切换）"
+                message = e.message + "（选一个仓库，导入成功后才保存）"
                 screen = Screen.Import
             } catch (e: Exception) {
-                message = "导入失败：${e.message ?: e.javaClass.simpleName}。这条源可能失效了，去导入页换一条多仓试试。"
-                screen = Screen.Import
+                // 失败不保存，不覆盖上次成功的配置
+                message = "导入失败，未保存：${e.message ?: e.javaClass.simpleName}。" +
+                    "上次成功的配置还在，换一条源重试。"
+                screen = if (config != null) Screen.Settings else Screen.Import
             } finally {
                 loading = false
             }
@@ -212,17 +221,18 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
         return when {
             single -> { loadConfig(text.trim()); "已收到配置地址，电视正在导入。" }
             parsed.isNotEmpty() -> {
-                store.sourceEntries = (parsed + store.sourceEntries).distinctBy { it.url }
-                    .sortedWith(compareByDescending<SourceEntry> { it.multi })
-                loadConfig(parsed.first().url)
-                "已收到 ${parsed.size} 条源（多仓在前），电视正在导入「${parsed.first().name}」，其余在导入页自由切换。"
+                loadConfig(parsed.first().url, pendingEntries = parsed)
+                "已收到 ${parsed.size} 条源（多仓在前），电视正在导入「${parsed.first().name}」，成功后才保存。"
             }
             else -> "没识别到源地址，请粘贴单条配置地址或整份源清单再推送。"
         }
     }
 
+    // 重开自动加载上次用的配置，不用每次重新导入；没选过就用源列表第一条（多仓优先）
     LaunchedEffect(Unit) {
-        val active = store.activeConfigUrl.ifBlank { store.configUrls.firstOrNull() ?: "" }
+        val active = store.activeConfigUrl.ifBlank {
+            store.configUrls.firstOrNull() ?: store.sourceEntries.firstOrNull()?.url ?: ""
+        }
         if (active.isNotBlank()) loadConfig(active, save = false)
     }
 
@@ -248,7 +258,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
             ) {
                 Text("影视盒子", fontSize = if (isTv) 26.sp else 20.sp, fontWeight = FontWeight.Bold,
                     color = Color(0xFFF5B544))
-                Text(if (isTv) "TV版 v1.1" else "v1.1", fontSize = 12.sp,
+                Text(if (isTv) "TV版 v1.2" else "v1.2", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 Spacer(Modifier.height(12.dp))
                 val firstNavFocus = remember { FocusRequester() }
@@ -270,7 +280,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                 ) {
                     Text("影视盒子", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
                     Spacer(Modifier.width(8.dp))
-                    Text("v1.1", fontSize = 12.sp,
+                    Text("v1.2", fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
@@ -281,14 +291,21 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                     Text("加载中…", fontSize = 14.sp)
                 }
             }
-            message?.let {
-                Text(it, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.85f))
+            message?.let { msg ->
+                LaunchedEffect(msg) {
+                    kotlinx.coroutines.delay(6000); if (message == msg) message = null
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(msg, Modifier.weight(1f), fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.85f))
+                    TextButton(onClick = { message = null }) { Text("关闭") }
+                }
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (val s = screen) {
                     Screen.Home -> HomeScreen(isTv, config,
-                        onImport = { screen = Screen.Import },
+                        onImport = { screen = Screen.Settings },
                         onSite = { screen = Screen.SiteHome(it) },
                         onSearch = { screen = Screen.Search(it) },
                         onHistoryPlay = { item ->
@@ -299,7 +316,10 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                                 )
                             )
                         },
-                        store = store)
+                        store = store,
+                        onVod = { site, vod -> screen = Screen.Detail(site, vod) },
+                        onSwitchSource = { loadConfig(it) },
+                        onClearConfig = { config = null; message = "源配置已删除，导入新的配置就能继续看。" })
                     Screen.Live -> LiveScreen(isTv, config, store) { req -> screen = Screen.Play(req) }
                     Screen.Mine -> MineScreen(isTv, store, config,
                         onOpen = { site, vod -> screen = Screen.Detail(site, vod) },
@@ -311,9 +331,11 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                     Screen.Settings -> SettingsScreen(isTv, store, dark, onTheme, bigText, onBigText,
                         onImport = { screen = Screen.Import },
                         onLoadConfig = { loadConfig(it) },
+                        onClearConfig = { config = null; message = "源配置已删除，导入新的配置就能继续看。" },
+                        onPushReceive = { screen = Screen.PushReceive },
                         config = config)
                     Screen.Import -> ImportScreen(isTv, store, warehouses,
-                        onImport = { loadConfig(it) },
+                        onImport = { url, pending -> loadConfig(url, pendingEntries = pending) },
                         onScan = { screen = Screen.ScanQr },
                         onPushReceive = { screen = Screen.PushReceive },
                         onBack = { screen = Screen.Home })
@@ -333,7 +355,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                     is Screen.SiteHome -> SiteHomeScreen(isTv, s.site, config?.spider.orEmpty(),
                         onVod = { screen = Screen.Detail(s.site, it) },
                         onBack = { screen = Screen.Home })
-                    is Screen.Search -> SearchScreen(isTv, s.keyword, config,
+                    is Screen.Search -> SearchScreen(isTv, s.keyword, config, store,
                         onVod = { site, vod -> screen = Screen.Detail(site, vod) },
                         onBack = { screen = Screen.Home })
                     is Screen.Detail -> DetailScreen(isTv, s.site, s.vod, store, config?.spider.orEmpty(),
@@ -355,6 +377,15 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
             }
         }
     }
+}
+
+@Composable
+fun ConfirmDialog(title: String, text: String, confirm: String = "删除",
+                  onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(title) }, text = { Text(text) },
+        confirmButton = { Button(onClick = onConfirm) { Text(confirm) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }
 
 @Composable
@@ -478,15 +509,26 @@ fun VodGrid(vods: List<Vod>, isTv: Boolean, onVod: (Vod) -> Unit) {
 fun HomeScreen(
     isTv: Boolean, config: BoxConfig?, store: Store,
     onImport: () -> Unit, onSite: (Site) -> Unit, onSearch: (String) -> Unit,
-    onHistoryPlay: (HistoryItem) -> Unit
+    onHistoryPlay: (HistoryItem) -> Unit,
+    onVod: (Site, Vod) -> Unit,
+    onSwitchSource: (String) -> Unit, onClearConfig: () -> Unit
 ) {
+    var entries by remember { mutableStateOf(store.sourceEntries) }
+    var hiddenKeys by remember(config?.url) {
+        mutableStateOf(config?.let { store.hiddenSiteKeys(it.url) } ?: emptySet())
+    }
+    var pendingSource by remember { mutableStateOf<SourceEntry?>(null) }
+    var pendingSite by remember { mutableStateOf<Site?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var showSources by remember { mutableStateOf(false) }
+    var showSites by remember { mutableStateOf(false) }
     var keyword by remember { mutableStateOf("") }
     val history = remember { store.history() }
     val scope = rememberCoroutineScope()
     var health by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var checking by remember { mutableStateOf(false) }
     fun checkHealth() {
-        val sites = config?.sites?.take(40) ?: return
+        val sites = config?.sites?.filter { it.key !in hiddenKeys }?.take(40) ?: return
         checking = true
         scope.launch {
             val results = coroutineScope {
@@ -499,26 +541,108 @@ fun HomeScreen(
                 }.awaitAll()
             }
             health = results.toMap()
+            config?.let { cfg -> results.forEach { (k, ms) -> store.saveSiteHealth(cfg.url, k, ms) } }
             checking = false
         }
     }
-    val sortedSites = remember(config, health) {
-        val sites = config?.sites ?: emptyList()
-        if (health.isEmpty()) sites
-        else sites.sortedBy { val ms = health[it.key]; if (ms == null || ms < 0) Long.MAX_VALUE else ms }
+    val sortedSites = remember(config, health, hiddenKeys) {
+        val sites = config?.sites?.filter { it.key !in hiddenKeys } ?: emptyList()
+        val saved = config?.let { store.siteHealth(it.url) } ?: emptyMap()
+        val merged = saved + health
+        sites.sortedBy { val ms = merged[it.key]
+            when { ms == null -> Long.MAX_VALUE / 2; ms < 0 -> Long.MAX_VALUE; else -> ms } }
+    }
+    // 首页直接出内容：当前站点（上次用的优先）的分类 + 海报墙
+    var currentSite by remember(config?.url, hiddenKeys) {
+        mutableStateOf(
+            sortedSites.firstOrNull { it.key == store.lastSiteKey } ?: sortedSites.firstOrNull()
+        )
+    }
+    var homeCats by remember { mutableStateOf<List<Category>>(emptyList()) }
+    var homeVods by remember { mutableStateOf<List<Vod>>(emptyList()) }
+    var homeCat by remember { mutableStateOf<String?>(null) }
+    var homeLoading by remember { mutableStateOf(false) }
+    var homeError by remember { mutableStateOf<String?>(null) }
+    fun loadHomeContent(site: Site, autoTry: Int = 0) {
+        currentSite = site
+        homeLoading = true; homeError = null; homeCat = null
+        scope.launch {
+            try {
+                val (cats, list) = withContext(Dispatchers.IO) {
+                    CmsApi.home(site, config?.spider.orEmpty())
+                }
+                val visibleCats = if (site.categories.isNotEmpty())
+                    cats.filter { it.name in site.categories }.ifEmpty { cats } else cats
+                homeCats = visibleCats
+                var vods = list
+                if (vods.isEmpty() && visibleCats.isNotEmpty()) {
+                    val cat = visibleCats.firstOrNull { "电影" in it.name }
+                        ?: visibleCats.firstOrNull { "电视剧" in it.name }
+                        ?: visibleCats.first()
+                    homeCat = cat.id
+                    vods = withContext(Dispatchers.IO) {
+                        CmsApi.category(site, cat.id, 1, config?.spider.orEmpty())
+                    }
+                }
+                if (vods.isEmpty() && autoTry < 5) {
+                    val next = sortedSites.dropWhile { it.key != site.key }.drop(1)
+                        .firstOrNull()
+                    if (next != null) {
+                        notice = "「${site.name}」暂时没内容，已自动换到「${next.name}」"
+                        loadHomeContent(next, autoTry + 1); return@launch
+                    }
+                }
+                homeVods = vods; homeLoading = false
+                if (vods.isNotEmpty()) {
+                    store.lastSiteKey = site.key
+                    config?.let { store.saveSiteHealth(it.url, site.key, 1L) }
+                }
+            } catch (e: Exception) {
+                if (autoTry < 5) {
+                    val next = sortedSites.dropWhile { it.key != site.key }.drop(1)
+                        .firstOrNull()
+                    if (next != null) {
+                        notice = "「${site.name}」打不开，已自动换到「${next.name}」"
+                        loadHomeContent(next, autoTry + 1); return@launch
+                    }
+                }
+                config?.let { store.saveSiteHealth(it.url, site.key, -1L) }
+                homeError = e.message ?: "加载失败"; homeVods = emptyList()
+                homeLoading = false
+            }
+        }
+    }
+    fun loadHomeCategory(cat: Category) {
+        val site = currentSite ?: return
+        homeCat = cat.id; homeLoading = true; homeError = null
+        scope.launch {
+            try {
+                homeVods = withContext(Dispatchers.IO) {
+                    CmsApi.category(site, cat.id, 1, config?.spider.orEmpty())
+                }
+            } catch (e: Exception) { homeError = e.message ?: "加载失败" }
+            finally { homeLoading = false }
+        }
+    }
+    LaunchedEffect(config?.url, hiddenKeys) {
+        val site = sortedSites.firstOrNull { it.key == store.lastSiteKey }
+            ?: sortedSites.firstOrNull()
+        if (site != null && site.key != currentSite?.key || homeVods.isEmpty() && site != null)
+            loadHomeContent(site)
     }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = keyword, onValueChange = { keyword = it },
-                    placeholder = { Text("搜片名（跨站点）") },
+                    placeholder = { Text("搜索电影 / 电视剧（跨站点）") },
                     singleLine = true, modifier = Modifier.weight(1f)
                 )
                 Spacer(Modifier.width(10.dp))
-                Button(onClick = { if (keyword.isNotBlank()) onSearch(keyword.trim()) }) { Text("搜索") }
+                Button(onClick = { if (keyword.isNotBlank()) onSearch(keyword.trim()) }) { Text("搜索电影") }
             }
         }
+        notice?.let { item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) } }
         if (config == null) {
             item {
                 Column(
@@ -539,31 +663,79 @@ fun HomeScreen(
             }
         } else {
             item {
-                Text("当前配置：${config.name} · ${config.sites.size} 站点 · ${config.lives.size} 直播源",
-                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("当前配置：${config.name} · 站点：${currentSite?.name ?: "未选"}",
+                        Modifier.weight(1f), fontSize = 13.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+                    TextButton(onClick = onImport) { Text("去设置配") }
+                }
             }
+        }
+        if (config != null && currentSite != null) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("站点", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.width(12.dp))
-                    Chip(if (checking) "检测中…" else "站点健康检测") { if (!checking) checkHealth() }
-                    if (health.isNotEmpty()) {
-                        Spacer(Modifier.width(8.dp))
-                        Text("已按响应速度排序", fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+                    Text(currentSite!!.name, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(10.dp))
+                    Chip("打开站点页") { onSite(currentSite!!) }
+                    Spacer(Modifier.width(8.dp))
+                    Chip("刷新") { loadHomeContent(currentSite!!) }
+                    Spacer(Modifier.width(8.dp))
+                    Chip("删除本站点") { pendingSite = currentSite }
+                }
+            }
+            if (homeCats.isNotEmpty()) {
+                item {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item { Chip("推荐", selected = homeCat == null) {
+                            loadHomeContent(currentSite!!) } }
+                        items(homeCats, key = { it.id + it.name }) { cat ->
+                            Chip(cat.name, selected = homeCat == cat.id) { loadHomeCategory(cat) }
+                        }
                     }
                 }
             }
-            item {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(sortedSites) { site ->
-                        val ms = health[site.key]
-                        val suffix = when {
-                            ms == null -> " · ${SiteEngine.kindLabel(site)}"
-                            ms < 0 -> " · 无响应"
-                            else -> " · ${ms}ms"
+            when {
+                homeLoading -> item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.width(20.dp).height(20.dp))
+                        Spacer(Modifier.width(10.dp)); Text("正在加载电影电视剧…")
+                    }
+                }
+                homeError != null -> item {
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surface).padding(18.dp)) {
+                        Text("这个站点内容没加载出来", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        Spacer(Modifier.height(6.dp))
+                        Text("$homeError\n站点可能失效，换个站点通常就能看。",
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { loadHomeContent(currentSite!!) }) { Text("重试") }
+                            val next = sortedSites.firstOrNull { it.key != currentSite!!.key }
+                            if (next != null) Button(onClick = { loadHomeContent(next) }) {
+                                Text("换个站点")
+                            }
                         }
-                        Chip(site.name + suffix, onClick = { onSite(site) })
+                    }
+                }
+                homeVods.isEmpty() -> item {
+                    Text("这个分类暂时没有内容，换个分类或站点试试。", fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+                }
+                else -> {
+                    item {
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(if (isTv) 150.dp else 108.dp),
+                            modifier = Modifier.height(if (isTv) 560.dp else 520.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            items(homeVods, key = { it.id + it.name }) { vod ->
+                                VodCard(vod, isTv) { onVod(currentSite!!, vod) }
+                            }
+                        }
                     }
                 }
             }
@@ -586,6 +758,35 @@ fun HomeScreen(
                 }
             }
         }
+    }
+    pendingSource?.let { entry ->
+        ConfirmDialog("删除源配置？",
+            "确定删除「${entry.name}」吗？" +
+                if (store.activeConfigUrl == entry.url)
+                    "这是当前使用的源，删后会自动切换到剩余第一条，没有剩余就回到未导入状态。" else "",
+            onConfirm = {
+                val remaining = entries.filterNot { it.url == entry.url }
+                entries = remaining; store.sourceEntries = remaining
+                store.configUrls = store.configUrls.filterNot { it == entry.url }
+                val wasActive = store.activeConfigUrl == entry.url
+                pendingSource = null
+                if (wasActive) {
+                    if (remaining.isNotEmpty()) {
+                        notice = "已删除「${entry.name}」，正在切换到「${remaining.first().name}」"
+                        onSwitchSource(remaining.first().url)
+                    } else { store.activeConfigUrl = ""; onClearConfig() }
+                } else notice = "已删除源配置「${entry.name}」"
+            }, onDismiss = { pendingSource = null })
+    }
+    pendingSite?.let { site ->
+        ConfirmDialog("删除站点？",
+            "确定删除站点「${site.name}」吗？删后首页、搜索和健康检测都不再出现，设置里可以恢复。",
+            onConfirm = {
+                config?.let { store.hideSite(it.url, site.key, site.name) }
+                hiddenKeys = hiddenKeys + site.key
+                notice = "已删除站点「${site.name}」，设置里可恢复"
+                pendingSite = null
+            }, onDismiss = { pendingSite = null })
     }
 }
 
@@ -712,17 +913,18 @@ fun SiteHomeScreen(isTv: Boolean, site: Site, spider: String, onVod: (Vod) -> Un
 
 @Composable
 fun SearchScreen(
-    isTv: Boolean, keyword: String, config: BoxConfig?,
+    isTv: Boolean, keyword: String, config: BoxConfig?, store: Store,
     onVod: (Site, Vod) -> Unit, onBack: () -> Unit
 ) {
     var results by remember { mutableStateOf<List<Pair<Site, Vod>>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var doneSites by remember { mutableIntStateOf(0) }
-    val totalSites = config?.sites?.count { it.searchable } ?: 0
+    val hidden = config?.let { store.hiddenSiteKeys(it.url) } ?: emptySet()
+    val totalSites = config?.sites?.count { it.searchable && it.key !in hidden } ?: 0
 
     LaunchedEffect(keyword, config?.url) {
         loading = true; results = emptyList(); doneSites = 0
-        val sites = config?.sites?.filter { it.searchable } ?: emptyList()
+        val sites = config?.sites?.filter { it.searchable && it.key !in hidden } ?: emptyList()
         for (site in sites) {
             val found = withContext(Dispatchers.IO) {
                 runCatching { CmsApi.search(site, keyword, config?.spider.orEmpty()) }.getOrDefault(emptyList())
@@ -1066,6 +1268,7 @@ fun MineScreen(
 ) {
     var favorites by remember { mutableStateOf(store.favorites()) }
     var history by remember { mutableStateOf(store.history()) }
+    var confirmClearHistory by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { Text("我的收藏（${favorites.size}）", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
         if (favorites.isEmpty()) {
@@ -1100,9 +1303,7 @@ fun MineScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("播放历史（${history.size}）", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.width(12.dp))
-                if (history.isNotEmpty()) Chip("清空历史") {
-                    store.clearHistory(); history = emptyList()
-                }
+                if (history.isNotEmpty()) Chip("清空历史") { confirmClearHistory = true }
             }
         }
         if (history.isEmpty()) {
@@ -1131,14 +1332,32 @@ fun MineScreen(
             }
         }
     }
+    if (confirmClearHistory) ConfirmDialog("清空播放历史？", "确定清空全部播放历史吗？收藏不受影响。",
+        confirm = "清空",
+        onConfirm = { store.clearHistory(); history = emptyList(); confirmClearHistory = false },
+        onDismiss = { confirmClearHistory = false })
 }
 
 @Composable
 fun SettingsScreen(
     isTv: Boolean, store: Store, dark: Boolean, onTheme: (Boolean) -> Unit,
     bigText: Boolean, onBigText: (Boolean) -> Unit,
-    onImport: () -> Unit, onLoadConfig: (String) -> Unit, config: BoxConfig?
+    onImport: () -> Unit, onLoadConfig: (String) -> Unit,
+    onClearConfig: () -> Unit, onPushReceive: () -> Unit, config: BoxConfig?
 ) {
+    var entries by remember { mutableStateOf(store.sourceEntries) }
+    var hidden by remember { mutableStateOf(store.hiddenSites()) }
+    var pendingSource by remember { mutableStateOf<SourceEntry?>(null) }
+    var confirmAction by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var historyCount by remember { mutableIntStateOf(store.history().size) }
+    var favoriteCount by remember { mutableIntStateOf(store.favorites().size) }
+    var siteHealth by remember(config?.url) {
+        mutableStateOf(config?.let { store.siteHealth(it.url) } ?: emptyMap())
+    }
+    var pendingSite by remember { mutableStateOf<Site?>(null) }
+    var checkingSites by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     var speed by remember { mutableStateOf(store.defaultSpeed) }
     var buffer by remember { mutableIntStateOf(store.bufferSeconds) }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -1155,7 +1374,15 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                 )
                 Spacer(Modifier.height(10.dp))
-                Button(onClick = onImport) { Text("导入/切换配置") }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = onImport) { Text("导入/切换配置") }
+                    Button(onClick = onPushReceive) {
+                        Text(if (isTv) "显示推送二维码" else "本机接收推送")
+                    }
+                }
+                Text("配置全在这里配：导入、多仓切换、源删除、站点管理、推送二维码。成功才保存，失败不保存、不覆盖上次成功的。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
                 if (store.configUrls.size > 1) {
                     Spacer(Modifier.height(10.dp))
                     Text("已保存的配置（点选切换）：", fontSize = 13.sp)
@@ -1165,6 +1392,143 @@ fun SettingsScreen(
                                 overflow = TextOverflow.Ellipsis)
                         }
                     }
+                }
+            }
+        }
+        notice?.let { item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) } }
+        item { Text("源配置（${entries.size} 条 · 点选切换 · 可删除）",
+            fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+        if (entries.isEmpty()) {
+            item { Text("还没有源配置。导入多仓或整份源清单后会出现在这里。",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f)) }
+        } else {
+            items(entries, key = { it.url }) { entry ->
+                SourceRow(entry.name, entry.url, entry.multi,
+                    active = store.activeConfigUrl == entry.url,
+                    onClick = { onLoadConfig(entry.url) },
+                    onDelete = { pendingSource = entry })
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("站点管理（${config?.sites?.size ?: 0} 个 · 成功在前）",
+                    Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Chip(if (checkingSites) "检测中…" else "健康检测") {
+                    if (!checkingSites && config != null) {
+                        checkingSites = true
+                        scope.launch {
+                            val sites = config.sites.filter {
+                                it.key !in store.hiddenSiteKeys(config.url)
+                            }.take(40)
+                            val results = coroutineScope {
+                                sites.map { site -> async(Dispatchers.IO) {
+                                    val start = System.currentTimeMillis()
+                                    val ok = runCatching {
+                                        CmsApi.home(site, config.spider)
+                                    }.isSuccess
+                                    site.key to if (ok)
+                                        System.currentTimeMillis() - start else -1L
+                                } }.awaitAll()
+                            }
+                            results.forEach { (k, ms) -> store.saveSiteHealth(config.url, k, ms) }
+                            siteHealth = store.siteHealth(config.url)
+                            checkingSites = false
+                            notice = "检测完成：成功 ${results.count { it.second >= 0 }} 个，失败 ${results.count { it.second < 0 }} 个"
+                        }
+                    }
+                }
+            }
+        }
+        if (config == null) {
+            item { Text("先导入配置，这里会出现站点，可删除、重试、看成功失败。",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f)) }
+        } else {
+            val visible = config.sites.filter { it.key !in store.hiddenSiteKeys(config.url) }
+                .sortedBy { val ms = siteHealth[it.key]
+                    when { ms == null -> Long.MAX_VALUE / 2; ms < 0 -> Long.MAX_VALUE; else -> ms } }
+            item {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(if (isTv) 220.dp else 150.dp),
+                    modifier = Modifier.height(if (isTv) 420.dp else 380.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(visible, key = { it.key }) { site ->
+                        val ms = siteHealth[site.key]
+                        val status = when {
+                            ms == null -> "未检测"
+                            ms < 0 -> "失败"
+                            else -> "成功"
+                        }
+                        Column(Modifier.clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surface).padding(10.dp)) {
+                            Text(site.name, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text("$status · ${SiteEngine.kindLabel(site)}", fontSize = 12.sp,
+                                color = if (ms != null && ms < 0)
+                                    MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.primary)
+                            Row {
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        val ok = withContext(Dispatchers.IO) {
+                                            runCatching { CmsApi.home(site, config.spider) }.isSuccess
+                                        }
+                                        store.saveSiteHealth(config.url, site.key,
+                                            if (ok) 1L else -1L)
+                                        siteHealth = store.siteHealth(config.url)
+                                        notice = if (ok) "「${site.name}」重试成功"
+                                            else "「${site.name}」还是失败，可删除或换源"
+                                    }
+                                }) { Text("重试", fontSize = 12.sp) }
+                                TextButton(onClick = { pendingSite = site }) {
+                                    Text("删除", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                Text("已删站点（${hidden.size} 个）", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                if (hidden.isEmpty()) {
+                    Text("没有已删站点。首页站点下方点「删除」后会出现在这里，可恢复。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+                } else {
+                    hidden.forEach { h ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(h.siteName, Modifier.weight(1f), fontSize = 14.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            TextButton(onClick = {
+                                store.restoreSite(h.configUrl, h.siteKey)
+                                hidden = store.hiddenSites()
+                                notice = "已恢复站点「${h.siteName}」，回首页就能看到"
+                            }) { Text("恢复") }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Button(onClick = {
+                        store.restoreAllSites(); hidden = emptyList()
+                        notice = "已恢复全部站点"
+                    }) { Text("全部恢复") }
+                }
+            }
+        }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                Text("数据删除", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Chip("清空历史（$historyCount）") { confirmAction = "history" }
+                    Chip("清空收藏（$favoriteCount）") { confirmAction = "favorites" }
                 }
             }
         }
@@ -1250,22 +1614,62 @@ fun SettingsScreen(
             }
         }
         item {
-            Text("影视盒子 v1.1 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
+            Text("影视盒子 v1.2 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
         }
+    }
+    pendingSource?.let { entry ->
+        ConfirmDialog("删除源配置？",
+            "确定删除「${entry.name}」吗？" +
+                if (store.activeConfigUrl == entry.url)
+                    "这是当前使用的源，删后会自动切换到剩余第一条，没有剩余就回到未导入状态。" else "",
+            onConfirm = {
+                val remaining = entries.filterNot { it.url == entry.url }
+                entries = remaining; store.sourceEntries = remaining
+                store.configUrls = store.configUrls.filterNot { it == entry.url }
+                val wasActive = store.activeConfigUrl == entry.url
+                pendingSource = null
+                if (wasActive) {
+                    if (remaining.isNotEmpty()) {
+                        notice = "已删除「${entry.name}」，正在切换到「${remaining.first().name}」"
+                        onLoadConfig(remaining.first().url)
+                    } else { store.activeConfigUrl = ""; onClearConfig() }
+                } else notice = "已删除源配置「${entry.name}」"
+            }, onDismiss = { pendingSource = null })
+    }
+    pendingSite?.let { site ->
+        ConfirmDialog("删除站点？",
+            "确定删除站点「${site.name}」吗？删后首页不出现，下面可恢复。",
+            onConfirm = {
+                config?.let { store.hideSite(it.url, site.key, site.name) }
+                hidden = store.hiddenSites(); pendingSite = null
+                notice = "已删除站点「${site.name}」"
+            }, onDismiss = { pendingSite = null })
+    }
+    confirmAction?.let { action ->
+        ConfirmDialog(
+            if (action == "history") "清空播放历史？" else "清空收藏？",
+            if (action == "history") "确定清空全部播放历史吗？" else "确定清空全部收藏吗？",
+            confirm = "清空",
+            onConfirm = {
+                if (action == "history") { store.clearHistory(); historyCount = 0; notice = "播放历史已清空" }
+                else { store.clearFavorites(); favoriteCount = 0; notice = "收藏已清空" }
+                confirmAction = null
+            }, onDismiss = { confirmAction = null })
     }
 }
 
 @Composable
 fun ImportScreen(
     isTv: Boolean, store: Store, warehouses: List<Pair<String, String>>,
-    onImport: (String) -> Unit, onScan: () -> Unit,
+    onImport: (String, List<SourceEntry>) -> Unit, onScan: () -> Unit,
     onPushReceive: () -> Unit, onBack: () -> Unit
 ) {
     var url by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf(store.sourceEntries) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var pendingDelete by remember { mutableStateOf<SourceEntry?>(null) }
     val context = LocalContext.current
     val fileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -1276,10 +1680,8 @@ fun ImportScreen(
             }.getOrNull().orEmpty()
             val parsed = SourceListParser.parse(text)
             if (parsed.isNotEmpty()) {
-                entries = (parsed + entries).distinctBy { it.url }
-                    .sortedWith(compareByDescending<SourceEntry> { it.multi })
-                store.sourceEntries = entries
-                notice = "已导入 ${parsed.size} 条源（多仓在前），点一条切换"
+                notice = "收到 ${parsed.size} 条源，正在导入第一条「${parsed.first().name}」，成功后才保存整份清单"
+                onImport(parsed.first().url, parsed)
             } else notice = "文件里没找到源地址，确认是名称+地址的清单"
         }
     }
@@ -1289,13 +1691,10 @@ fun ImportScreen(
         val parsed = SourceListParser.parse(text)
         val single = text.lines().count { it.isNotBlank() } == 1 &&
             text.startsWith("http") && !text.contains(" ")
-        if (single) { onImport(text); return }
+        if (single) { onImport(text, emptyList()); return }
         if (parsed.isEmpty()) { notice = "没识别到源地址，粘贴单条配置地址或整份源清单"; return }
-        entries = (parsed + entries).distinctBy { it.url }
-            .sortedWith(compareByDescending<SourceEntry> { it.multi })
-        store.sourceEntries = entries
-        url = ""
-        notice = "已导入 ${parsed.size} 条源（多仓在前），点一条切换，失效就换下一条"
+        notice = "收到 ${parsed.size} 条源，正在导入第一条「${parsed.first().name}」，成功后才保存整份清单"
+        onImport(parsed.first().url, parsed)
     }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -1349,7 +1748,7 @@ fun ImportScreen(
             item { Text("这是多仓配置，选一个仓库导入：", fontWeight = FontWeight.Bold) }
             items(warehouses) { (name, u) ->
                 SourceRow(name, u, multi = true, active = store.activeConfigUrl == u,
-                    onClick = { onImport(u) }, onDelete = null)
+                    onClick = { onImport(u, warehouses.map { (n, w) -> SourceEntry(n, w, true) }) }, onDelete = null)
             }
         }
         if (entries.isNotEmpty()) {
@@ -1360,21 +1759,25 @@ fun ImportScreen(
             items(entries, key = { it.url }) { entry ->
                 SourceRow(entry.name, entry.url, entry.multi,
                     active = store.activeConfigUrl == entry.url,
-                    onClick = { onImport(entry.url) },
-                    onDelete = {
-                        entries = entries.filterNot { it.url == entry.url }
-                        store.sourceEntries = entries
-                    })
+                    onClick = { onImport(entry.url, emptyList()) },
+                    onDelete = { pendingDelete = entry })
             }
         }
         if (store.configUrls.isNotEmpty()) {
             item { Text("历史配置", fontWeight = FontWeight.Bold) }
             items(store.configUrls) { saved ->
-                TextButton(onClick = { onImport(saved) }) {
+                TextButton(onClick = { onImport(saved, emptyList()) }) {
                     Text(saved, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
+    }
+    pendingDelete?.let { entry ->
+        ConfirmDialog("删除源配置？", "确定删除「${entry.name}」吗？",
+            onConfirm = {
+                entries = entries.filterNot { it.url == entry.url }
+                store.sourceEntries = entries; pendingDelete = null
+            }, onDismiss = { pendingDelete = null })
     }
 }
 
@@ -1499,12 +1902,13 @@ fun ScanQrScreen(onResult: (String) -> Unit, onBack: () -> Unit) {
 fun PushReceiveScreen(onPush: (String) -> String, onBack: () -> Unit) {
     var address by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("等待手机推送…（10 分钟后自动关闭）") }
+    var pendingText by remember { mutableStateOf<String?>(null) }
     DisposableEffect(Unit) {
         address = runCatching {
             PushServer.start { text ->
-                val result = onPush(text)
-                status = result
-                result
+                pendingText = text
+                status = "已收到手机推送，请在电视上确认导入"
+                "已发送到电视，请在电视上点「确认导入」"
             }
         }.getOrElse { "启动失败：${it.message ?: it.javaClass.simpleName}" }
         onDispose { PushServer.stop() }
@@ -1537,6 +1941,18 @@ fun PushReceiveScreen(onPush: (String) -> String, onBack: () -> Unit) {
             item { Text(address, color = MaterialTheme.colorScheme.error) }
         }
         item { Text(status, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary) }
+        if (pendingText != null) {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = {
+                        status = onPush(pendingText!!); pendingText = null
+                    }) { Text("确认导入") }
+                    Button(onClick = {
+                        pendingText = null; status = "已拒绝这次推送，未保存"
+                    }) { Text("拒绝") }
+                }
+            }
+        }
         item { Button(onClick = onBack) { Text("关闭推送") } }
     }
 }
