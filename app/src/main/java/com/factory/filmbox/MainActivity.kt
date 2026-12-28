@@ -2155,7 +2155,6 @@ fun ImportScreen(
 }
 
 @Composable
-@Composable
 fun StatusBadge(status: String?, active: Boolean = false) {
     val (label, bg, fg) = when {
         active -> Triple("● 当前使用", Color(0xFFF5B544), Color(0xFF1A1405))
@@ -2169,6 +2168,7 @@ fun StatusBadge(status: String?, active: Boolean = false) {
     }
 }
 
+@Composable
 fun SourceRow(
     name: String, url: String, multi: Boolean, active: Boolean,
     onClick: () -> Unit, onDelete: (() -> Unit)?,
