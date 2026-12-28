@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.view.KeyEvent
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -139,6 +140,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         val activity = context as? Activity
         val oldOrientation = activity?.requestedOrientation
         if (!isTv) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        // 播放不息屏（点播/直播一样），退出播放页释放
+        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val listener = object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
                 // 无扩展名流常被误判：先换一种源类型重试一次，再提示换线路
@@ -176,6 +179,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             request.onProgress(index, player.currentPosition.coerceAtLeast(0))
             player.removeListener(listener)
             player.release()
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             if (!isTv) activity?.requestedOrientation =
                 oldOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
@@ -188,6 +192,14 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             durationMs = player.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
             if (positionMs > 0 && !request.isLive) request.onProgress(index, positionMs)
         }
+    }
+
+    LaunchedEffect(playing) {
+        val activity = context as? Activity
+        if (playing) activity?.window?.addFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else activity?.window?.clearFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     LaunchedEffect(showControls) {
