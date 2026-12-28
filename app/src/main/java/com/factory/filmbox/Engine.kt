@@ -377,13 +377,20 @@ object JsEngine {
         if (text.startsWith("http")) return text to emptyMap()
         val json = runCatching { JSONObject(text) }.getOrNull()
             ?: return fallbackId to emptyMap()
-        val url = json.optString("url").trim()
-        if (url.isBlank()) throw IllegalStateException("解析结果为空")
+        var url = json.optString("url").trim()
+            .ifBlank { json.optJSONObject("data")?.optString("url").orEmpty().trim() }
+            .ifBlank { json.optString("playUrl").trim() }
+            .ifBlank { json.optJSONArray("url")?.optString(0).orEmpty().trim() }
+        if (url.isBlank()) {
+            if (json.optInt("parse", 0) == 1 && fallbackId.startsWith("http"))
+                url = fallbackId
+            else throw IllegalStateException("解析结果为空")
+        }
         val headers = mutableMapOf<String, String>()
-        json.optJSONObject("header")?.let { h ->
+        (json.optJSONObject("header") ?: json.optJSONObject("headers"))?.let { h ->
             h.keys().forEach { headers[it] = h.optString(it) }
         }
-        return url to headers
+        return url.replace("\\/", "/") to headers
     }
 }
 
@@ -412,7 +419,17 @@ object DrpyRule {
             if (spec.isBlank()) return ""
             val (sel, attr) = JsoupBridge.splitAttr(spec)
             val target = if (sel.isBlank()) e else e.select(sel).firstOrNull() ?: return ""
-            return if (attr.isBlank()) target.text().trim() else target.attr(attr).trim()
+            if (attr.isBlank()) return target.text().trim()
+            val v = target.attr(attr).trim()
+            if (v.isNotBlank()) return v
+            for (a in listOf("data-src", "data-original", "data-lazy-src", "srcset")) {
+                val d = target.attr(a).trim().substringBefore(" ")
+                if (d.isNotBlank()) return d
+            }
+            return target.select("img").firstOrNull()?.let { img ->
+                listOf("data-src", "data-original", "src")
+                    .firstNotNullOfOrNull { img.attr(it).trim().takeIf { s -> s.isNotBlank() } }
+            } ?: ""
         }
         return JsoupBridge.select(html, parts[0]).mapNotNull { e ->
             val name = field(e, parts.getOrNull(1).orEmpty())

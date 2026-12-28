@@ -41,7 +41,8 @@ data class BoxConfig(
     val sites: List<Site>,
     val lives: List<LiveSource>,
     val wallpaper: String = "",
-    val spider: String = ""
+    val spider: String = "",
+    val parses: List<Pair<String, String>> = emptyList()
 )
 
 data class Category(val id: String, val name: String)
@@ -296,7 +297,16 @@ object ConfigParser {
             sites = sites,
             lives = lives,
             wallpaper = json.optString("wallpaper").trim(),
-            spider = json.optString("spider").trim()
+            spider = json.optString("spider").trim(),
+            parses = buildList {
+                val arr = json.optJSONArray("parses") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val u = o.optString("url").trim()
+                    if (u.startsWith("http"))
+                        add(o.optString("name").ifBlank { "解析${i + 1}" } to u)
+                }
+            }
         )
     }
 }
@@ -321,10 +331,26 @@ object CmsApi {
         return JSONObject(ConfigParser.stripComments(raw).trim().trimStart('﻿'))
     }
 
-    private fun parseVod(o: JSONObject): Vod = Vod(
-        id = o.optString("vod_id"),
-        name = o.optString("vod_name").trim(),
-        pic = o.optString("vod_pic").trim(),
+    fun normalizeUrl(u: String, base: String = ""): String {
+        var s = u.trim().replace("\\/", "/").trim('"', '\'')
+        if (s.isBlank()) return ""
+        if (s.startsWith("//")) s = "https:$s"
+        if (s.startsWith("http")) return s
+        if (base.startsWith("http"))
+            return runCatching { URL(URL(base), s).toString() }.getOrDefault(s)
+        return s
+    }
+
+    private fun firstField(o: JSONObject, vararg keys: String): String =
+        keys.firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotBlank() } }
+            ?: ""
+
+    private fun parseVod(o: JSONObject, base: String = ""): Vod = Vod(
+        id = firstField(o, "vod_id", "id"),
+        name = firstField(o, "vod_name", "name", "title"),
+        pic = normalizeUrl(
+            firstField(o, "vod_pic", "pic", "cover", "vod_pic_slide", "img",
+                "image", "poster", "vod_poster", "thumb"), base),
         remarks = o.optString("vod_remarks").trim(),
         year = o.optString("vod_year").trim(),
         area = o.optString("vod_area").trim(),
@@ -332,11 +358,11 @@ object CmsApi {
         actor = o.optString("vod_actor").trim(),
         director = o.optString("vod_director").trim(),
         content = o.optString("vod_content").replace(Regex("<[^>]+>"), "").trim(),
-        playFrom = o.optString("vod_play_from").trim(),
-        playUrl = o.optString("vod_play_url").trim()
+        playFrom = firstField(o, "vod_play_from", "play_from"),
+        playUrl = firstField(o, "vod_play_url", "play_url")
     )
 
-    fun parseList(json: JSONObject): Pair<List<Category>, List<Vod>> {
+    fun parseList(json: JSONObject, base: String = ""): Pair<List<Category>, List<Vod>> {
         val cats = buildList {
             val arr = json.optJSONArray("class") ?: JSONArray()
             for (i in 0 until arr.length()) {
@@ -350,7 +376,7 @@ object CmsApi {
             val arr = json.optJSONArray("list") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                parseVod(o).takeIf { it.name.isNotBlank() }?.let { add(it) }
+                parseVod(o, base).takeIf { it.name.isNotBlank() }?.let { add(it) }
             }
         }
         return cats to vods
@@ -358,7 +384,7 @@ object CmsApi {
 
     /** Home: categories + latest list. */
     fun home(site: Site, spider: String = ""): Pair<List<Category>, List<Vod>> = when (site.type) {
-        1 -> parseList(fetchJson(site, mapOf("ac" to "list", "pg" to "1")))
+        1 -> parseList(fetchJson(site, mapOf("ac" to "list", "pg" to "1")), site.api)
         0 -> XmlCms.home(site)
         3 -> SiteEngine.home(site, spider)
         else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
@@ -366,7 +392,8 @@ object CmsApi {
 
     fun category(site: Site, typeId: String, page: Int, spider: String = ""): List<Vod> = when (site.type) {
         1 -> parseList(
-            fetchJson(site, mapOf("ac" to "list", "t" to typeId, "pg" to page.toString()))
+            fetchJson(site, mapOf("ac" to "list", "t" to typeId, "pg" to page.toString())),
+            site.api
         ).second
         0 -> XmlCms.category(site, typeId, page)
         3 -> SiteEngine.category(site, spider, typeId, page)
@@ -374,7 +401,7 @@ object CmsApi {
     }
 
     fun detail(site: Site, vodId: String, spider: String = ""): Vod = when (site.type) {
-        1 -> parseList(fetchJson(site, mapOf("ac" to "detail", "ids" to vodId))).second
+        1 -> parseList(fetchJson(site, mapOf("ac" to "detail", "ids" to vodId)), site.api).second
             .firstOrNull() ?: throw IllegalStateException("详情为空")
         0 -> XmlCms.detail(site, vodId)
         3 -> SiteEngine.detail(site, spider, vodId)
@@ -384,21 +411,68 @@ object CmsApi {
     fun search(site: Site, keyword: String, spider: String = ""): List<Vod> = when (site.type) {
         1 -> {
             val byDetail = runCatching {
-                parseList(fetchJson(site, mapOf("ac" to "detail", "wd" to keyword))).second
+                parseList(fetchJson(site, mapOf("ac" to "detail", "wd" to keyword)), site.api).second
             }.getOrDefault(emptyList())
             if (byDetail.isNotEmpty()) byDetail
-            else parseList(fetchJson(site, mapOf("ac" to "list", "wd" to keyword))).second
+            else parseList(fetchJson(site, mapOf("ac" to "list", "wd" to keyword)), site.api).second
         }
         0 -> XmlCms.search(site, keyword)
         3 -> SiteEngine.search(site, spider, keyword)
         else -> emptyList()
     }
 
-    /** Resolve episode id to direct URL (type 3 may need engine play). */
-    fun playUrl(site: Site, spider: String, flag: String, id: String): Pair<String, Map<String, String>> =
-        if (id.startsWith("http") && site.type != 3) id to emptyMap()
-        else if (site.type == 3) SiteEngine.play(site, spider, flag, id)
-        else id to emptyMap()
+    fun defaultHeaders(site: Site): Map<String, String> {
+        val origin = runCatching {
+            val u = URL(site.api); "${u.protocol}://${u.host}/"
+        }.getOrDefault("")
+        return buildMap {
+            if (origin.isNotBlank()) put("Referer", origin)
+            put("User-Agent",
+                "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
+        }
+    }
+
+    private fun isDirectMedia(u: String): Boolean {
+        val l = u.lowercase()
+        return l.contains(".m3u8") || l.contains(".mp4") || l.contains(".mkv") ||
+            l.contains(".ts") || l.contains("/hls/") || l.contains(".flv")
+    }
+
+    private fun tryParses(parses: List<Pair<String, String>>, id: String): String? {
+        for ((_, parseUrl) in parses) {
+            val target = parseUrl + URLEncoder.encode(id, "UTF-8")
+            val raw = runCatching { Http.get(target, 10000) }.getOrNull() ?: continue
+            val json = runCatching {
+                JSONObject(ConfigParser.stripComments(raw).trim().trimStart('﻿'))
+            }.getOrNull()
+            val u = json?.let {
+                it.optString("url").ifBlank {
+                    it.optJSONObject("data")?.optString("url").orEmpty()
+                }.ifBlank { it.optString("playUrl") }
+            }?.trim().orEmpty()
+            if (u.startsWith("http")) return normalizeUrl(u)
+            Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(raw)
+                ?.let { return it.value.replace("\\/", "/") }
+        }
+        return null
+    }
+
+    fun playUrl(site: Site, spider: String, flag: String, id: String,
+                parses: List<Pair<String, String>> = emptyList()
+    ): Pair<String, Map<String, String>> {
+        val clean = normalizeUrl(id, site.api)
+        if (site.type == 3) {
+            val (u, h) = SiteEngine.play(site, spider, flag, id)
+            val url = normalizeUrl(u, site.api)
+            if (isDirectMedia(url)) return url to (defaultHeaders(site) + h)
+            tryParses(parses, url)?.let { return it to (defaultHeaders(site) + h) }
+            return url to (defaultHeaders(site) + h)
+        }
+        if (isDirectMedia(clean)) return clean to defaultHeaders(site)
+        tryParses(parses, clean)?.let { return it to defaultHeaders(site) }
+        if (clean.startsWith("http")) return clean to defaultHeaders(site)
+        throw IllegalStateException("播放地址不是直链且解析接口无结果，换线路或换站点试试")
+    }
 }
 
 /** Minimal CMS XML (type 0) support: regex extraction, defensive, never crashes a list. */
@@ -430,7 +504,7 @@ object XmlCms {
                 Vod(
                     id = tag(b, "id"),
                     name = tag(b, "name"),
-                    pic = tag(b, "pic"),
+                    pic = CmsApi.normalizeUrl(tag(b, "pic").ifBlank { tag(b, "cover") }.ifBlank { tag(b, "img") }),
                     remarks = tag(b, "note"),
                     year = tag(b, "year"),
                     area = tag(b, "area"),
@@ -639,6 +713,8 @@ class Store(context: Context) {
     ).apply()
     fun hideSite(configUrl: String, siteKey: String, siteName: String) =
         saveHidden(hiddenSites() + HiddenSite(configUrl, siteKey, siteName))
+    fun hideSites(configUrl: String, sites: List<Pair<String, String>>) =
+        saveHidden(hiddenSites() + sites.map { HiddenSite(configUrl, it.first, it.second) })
     fun restoreSite(configUrl: String, siteKey: String) =
         saveHidden(hiddenSites().filterNot { it.configUrl == configUrl && it.siteKey == siteKey })
     fun restoreAllSites() = saveHidden(emptyList())
@@ -656,6 +732,24 @@ class Store(context: Context) {
             .filter { it.isNotBlank() && !it.startsWith("$configUrl\t$key\t") }
         prefs.edit().putString("site_health",
             (others + "$configUrl\t$key\t$ms").joinToString("\n")).apply()
+    }
+    // 源可用性（可用保留、不可用不导入；列表自动提示）
+    fun sourceHealth(): Map<String, Long> =
+        prefs.getString("source_health", "")!!.split("\n").filter { it.isNotBlank() }
+            .mapNotNull { line ->
+                val p = line.split("\t")
+                if (p.size >= 2) p[0] to (p[1].toLongOrNull() ?: -1L) else null
+            }.toMap()
+    fun saveSourceHealth(url: String, ms: Long) {
+        val others = prefs.getString("source_health", "")!!.split("\n")
+            .filter { it.isNotBlank() && !it.startsWith("$url\t") }
+        prefs.edit().putString("source_health",
+            (others + "$url\t$ms").joinToString("\n")).apply()
+    }
+    fun removeSourceHealth(urls: Set<String>) {
+        val keep = prefs.getString("source_health", "")!!.split("\n")
+            .filter { it.isNotBlank() && it.substringBefore("\t") !in urls }
+        prefs.edit().putString("source_health", keep.joinToString("\n")).apply()
     }
     fun removeFavorite(siteKey: String, vodId: String) {
         val list = favorites().filterNot { it.siteKey == siteKey && it.vodId == vodId }

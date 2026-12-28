@@ -175,38 +175,114 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
     var message by remember { mutableStateOf<String?>(null) }
     var warehouses by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
 
+    // 探测一条源是否可用：能拉取并解析出配置（或多仓仓库列表）才算可用
+    suspend fun probeSource(url: String): Pair<BoxConfig?, List<Pair<String, String>>> {
+        val raw = withContext(Dispatchers.IO) { Http.get(url, 8000) }
+        return try {
+            withContext(Dispatchers.Default) { ConfigParser.parse(url, raw) } to emptyList()
+        } catch (e: MultiWarehouseException) {
+            null to e.warehouses
+        }
+    }
+
     fun loadConfig(url: String, save: Boolean = true, pendingEntries: List<SourceEntry> = emptyList()) {
         if (url.isBlank()) return
         loading = true; message = null
         scope.launch {
             try {
-                val raw = withContext(Dispatchers.IO) { Http.get(url) }
-                val parsed = withContext(Dispatchers.Default) { ConfigParser.parse(url, raw) }
-                config = parsed
-                warehouses = emptyList()
-                if (save) {
-                    store.configUrls = (listOf(url) + store.configUrls).distinct()
-                    store.activeConfigUrl = url
-                    // 成功才保存：待保存的源列表这时才写入
-                    var merged = (pendingEntries + store.sourceEntries).distinctBy { it.url }
-                        .sortedWith(compareByDescending<SourceEntry> { it.multi })
-                    if (merged.none { it.url == url }) {
-                        merged = merged + SourceEntry(parsed.name.ifBlank { "我的配置" }, url, false)
+                if (pendingEntries.isNotEmpty()) {
+                    // 批量导入/推送：先检测，可用保留、不可用不导入不保存
+                    val results = coroutineScope {
+                        pendingEntries.map { entry -> async(Dispatchers.IO) {
+                            val start = System.currentTimeMillis()
+                            runCatching { probeSource(entry.url) }
+                                .fold({ Triple(entry, it, System.currentTimeMillis() - start) },
+                                    { Triple(entry, null, -1L) })
+                        } }.awaitAll()
                     }
-                    store.sourceEntries = merged
+                    results.forEach { (e, _, ms) -> store.saveSourceHealth(e.url, ms) }
+                    val usable = results.filter { it.second != null }
+                    val skipped = results.size - usable.size
+                    if (usable.isEmpty()) {
+                        message = "导入失败：${results.size} 条源全部不可用，未导入未保存。" +
+                            "上次成功的配置还在，换一份清单重试。"
+                        screen = if (config != null) Screen.Settings else Screen.Import
+                        return@launch
+                    }
+                    // 只保存可用源
+                    val usableEntries = usable.map { it.first }
+                    store.sourceEntries = (usableEntries + store.sourceEntries)
+                        .distinctBy { it.url }
+                        .sortedWith(compareByDescending<SourceEntry> { it.multi })
+                    val firstConfig = usable.firstOrNull { it.second!!.first != null }
+                    if (firstConfig != null) {
+                        val parsed = firstConfig.second!!.first!!
+                        config = parsed; warehouses = emptyList()
+                        store.configUrls = (listOf(parsed.url) + store.configUrls).distinct()
+                        store.activeConfigUrl = parsed.url
+                        message = "导入成功：可用 ${usable.size} 条已保留" +
+                            (if (skipped > 0) "，跳过不可用 $skipped 条" else "") +
+                            "。当前「${firstConfig.first.name}」${parsed.sites.size} 个站点"
+                        screen = Screen.Home
+                    } else {
+                        warehouses = usable.first().second!!.second
+                        message = "可用 ${usable.size} 条已保留" +
+                            (if (skipped > 0) "，跳过不可用 $skipped 条" else "") +
+                            "。这是多仓，选一个仓库导入"
+                        screen = Screen.Import
+                    }
+                    return@launch
                 }
-                message = "配置已导入：${parsed.sites.size} 个站点 · ${parsed.lives.size} 个直播源"
-                screen = Screen.Home
-            } catch (e: MultiWarehouseException) {
-                // 多仓还没选仓库，不保存；选的仓库导入成功后才保存整份仓库列表
-                warehouses = e.warehouses
-                message = e.message + "（选一个仓库，导入成功后才保存）"
-                screen = Screen.Import
-            } catch (e: Exception) {
-                // 失败不保存，不覆盖上次成功的配置
-                message = "导入失败，未保存：${e.message ?: e.javaClass.simpleName}。" +
-                    "上次成功的配置还在，换一条源重试。"
-                screen = if (config != null) Screen.Settings else Screen.Import
+                // 单条导入/切换：不可用不保存，并自动提示切换到可用源
+                val start = System.currentTimeMillis()
+                try {
+                    val (parsed, wh) = probeSource(url)
+                    store.saveSourceHealth(url, System.currentTimeMillis() - start)
+                    if (parsed == null) {
+                        warehouses = wh
+                        message = "这是多仓配置，共 ${wh.size} 个仓库，选一个导入（成功后才保存）"
+                        screen = Screen.Import
+                        return@launch
+                    }
+                    config = parsed; warehouses = emptyList()
+                    if (save) {
+                        store.configUrls = (listOf(url) + store.configUrls).distinct()
+                        store.activeConfigUrl = url
+                        var merged = store.sourceEntries
+                            .sortedWith(compareByDescending<SourceEntry> { it.multi })
+                        if (merged.none { it.url == url }) {
+                            merged = merged + SourceEntry(
+                                parsed.name.ifBlank { "我的配置" }, url, false)
+                        }
+                        store.sourceEntries = merged
+                    }
+                    message = "配置可用，已导入：${parsed.sites.size} 个站点 · ${parsed.lives.size} 个直播源"
+                    screen = Screen.Home
+                } catch (e: Exception) {
+                    store.saveSourceHealth(url, -1L)
+                    // 当前源不可用：自动找下一条可用源切换，失败不保存为当前
+                    val candidates = store.sourceEntries.filter { it.url != url }
+                    var switched: String? = null
+                    for (cand in candidates) {
+                        val cs = System.currentTimeMillis()
+                        val r = runCatching { probeSource(cand.url) }.getOrNull()
+                        store.saveSourceHealth(cand.url,
+                            if (r != null) System.currentTimeMillis() - cs else -1L)
+                        if (r?.first != null) {
+                            config = r.first; warehouses = emptyList()
+                            store.activeConfigUrl = cand.url
+                            store.configUrls =
+                                (listOf(cand.url) + store.configUrls).distinct()
+                            switched = cand.name
+                            break
+                        }
+                    }
+                    message = if (switched != null)
+                        "源不可用，未保存为当前。已自动切换到可用源「$switched」"
+                    else "源不可用，未导入未保存：${e.message ?: e.javaClass.simpleName}。" +
+                        "去设置重新检测或换一条源"
+                    screen = if (config != null) Screen.Home else Screen.Import
+                }
             } finally {
                 loading = false
             }
@@ -222,7 +298,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
             single -> { loadConfig(text.trim()); "已收到配置地址，电视正在导入。" }
             parsed.isNotEmpty() -> {
                 loadConfig(parsed.first().url, pendingEntries = parsed)
-                "已收到 ${parsed.size} 条源（多仓在前），电视正在导入「${parsed.first().name}」，成功后才保存。"
+                "已收到 ${parsed.size} 条源，电视正在检测，可用才保留、不可用不导入。"
             }
             else -> "没识别到源地址，请粘贴单条配置地址或整份源清单再推送。"
         }
@@ -258,7 +334,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
             ) {
                 Text("影视盒子", fontSize = if (isTv) 26.sp else 20.sp, fontWeight = FontWeight.Bold,
                     color = Color(0xFFF5B544))
-                Text(if (isTv) "TV版 v1.2" else "v1.2", fontSize = 12.sp,
+                Text(if (isTv) "TV版 v1.3" else "v1.3", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 Spacer(Modifier.height(12.dp))
                 val firstNavFocus = remember { FocusRequester() }
@@ -280,7 +356,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                 ) {
                     Text("影视盒子", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
                     Spacer(Modifier.width(8.dp))
-                    Text("v1.2", fontSize = 12.sp,
+                    Text("v1.3", fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
@@ -358,7 +434,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                     is Screen.Search -> SearchScreen(isTv, s.keyword, config, store,
                         onVod = { site, vod -> screen = Screen.Detail(site, vod) },
                         onBack = { screen = Screen.Home })
-                    is Screen.Detail -> DetailScreen(isTv, s.site, s.vod, store, config?.spider.orEmpty(),
+                    is Screen.Detail -> DetailScreen(isTv, s.site, s.vod, store, config?.spider.orEmpty(), config?.parses.orEmpty(),
                         onPlay = { req -> screen = Screen.Play(req) },
                         onBack = { screen = Screen.Home })
                     is Screen.Play -> Unit
@@ -436,15 +512,46 @@ fun Chip(text: String, selected: Boolean = false, onClick: () -> Unit) {
 fun Poster(url: String, modifier: Modifier = Modifier) {
     var bitmap by remember(url) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(url) {
-        if (url.startsWith("http")) {
+        val clean = CmsApi.normalizeUrl(url)
+        if (clean.startsWith("http")) {
             bitmap = withContext(Dispatchers.IO) {
-                runCatching {
-                    val conn = URL(url).openConnection().apply {
-                        connectTimeout = 8000; readTimeout = 8000
-                        setRequestProperty("User-Agent", "Mozilla/5.0")
+                // 防盗链：带完整 UA + 图片域名 Referer；失败换 http/https 重试，跨协议重定向手动跟
+                val candidates = listOf(clean,
+                    if (clean.startsWith("https://")) "http://" + clean.removePrefix("https://")
+                    else "https://" + clean.removePrefix("http://")).distinct()
+                var bmp: android.graphics.Bitmap? = null
+                for (cand in candidates) {
+                    var current = cand
+                    repeat(4) {
+                        if (bmp != null) return@repeat
+                        runCatching {
+                            val conn = URL(current).openConnection()
+                                as java.net.HttpURLConnection
+                            conn.connectTimeout = 8000; conn.readTimeout = 8000
+                            conn.instanceFollowRedirects = false
+                            conn.setRequestProperty("User-Agent",
+                                "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
+                            runCatching {
+                                val u = URL(current)
+                                conn.setRequestProperty("Referer", "${u.protocol}://${u.host}/")
+                            }
+                            val code = conn.responseCode
+                            if (code in 301..308) {
+                                val loc = conn.getHeaderField("Location")
+                                conn.disconnect()
+                                if (!loc.isNullOrBlank())
+                                    current = URL(URL(current), loc).toString()
+                            } else if (code in 200..299) {
+                                bmp = conn.inputStream.use {
+                                    BitmapFactory.decodeStream(it)
+                                }
+                                conn.disconnect()
+                            } else conn.disconnect()
+                        }
                     }
-                    conn.getInputStream().use { BitmapFactory.decodeStream(it) }
-                }.getOrNull()
+                    if (bmp != null) break
+                }
+                bmp
             }
         }
     }
@@ -971,6 +1078,7 @@ fun SearchScreen(
 @Composable
 fun DetailScreen(
     isTv: Boolean, site: Site, initial: Vod, store: Store, spider: String,
+    parses: List<Pair<String, String>> = emptyList(),
     onPlay: (PlayRequest) -> Unit, onBack: () -> Unit
 ) {
     var vod by remember { mutableStateOf(initial) }
@@ -996,20 +1104,38 @@ fun DetailScreen(
     var resolving by remember { mutableStateOf(false) }
     fun playEpisode(eps: List<Pair<String, String>>, idx: Int, startMs: Long, flag: String) {
         val ep = eps.getOrNull(idx) ?: return
-        if (ep.second.startsWith("http") && site.type != 3) {
-            onPlay(playRequest(site, vod, eps, idx, startMs, store)); return
-        }
         resolving = true; error = null
         scope.launch {
             try {
                 val (url, headers) = withContext(Dispatchers.IO) {
-                    CmsApi.playUrl(site, spider, flag, ep.second)
+                    CmsApi.playUrl(site, spider, flag, ep.second, parses)
                 }
                 val resolved = eps.mapIndexed { i, e -> if (i == idx) e.first to url else e }
                 onPlay(playRequest(site, vod, resolved, idx, startMs, store)
                     .copy(headers = headers))
             } catch (e: Exception) {
-                error = "播放解析失败：${e.message ?: "未知错误"}，换一集或换线路试试"
+                // 本线路解析失败：自动试其他线路的同一集
+                var played = false
+                for ((li, line) in lines.withIndex()) {
+                    if (line.first == flag) continue
+                    val alt = line.second.getOrNull(idx) ?: line.second.firstOrNull()
+                        ?: continue
+                    val r = runCatching {
+                        withContext(Dispatchers.IO) {
+                            CmsApi.playUrl(site, spider, line.first, alt.second, parses)
+                        }
+                    }.getOrNull() ?: continue
+                    val resolved = line.second.mapIndexed { i, e2 ->
+                        if (e2 == alt) e2.first to r.first else e2
+                    }
+                    lineIndex = li
+                    onPlay(playRequest(site, vod, resolved,
+                        resolved.indexOfFirst { it.second == r.first }.coerceAtLeast(0),
+                        startMs, store).copy(headers = r.second))
+                    played = true; break
+                }
+                if (!played) error = "播放失败：${e.message ?: "未知错误"}。" +
+                    "已自动试过其他线路，换个站点或换条源试试"
             } finally { resolving = false }
         }
     }
@@ -1357,6 +1483,12 @@ fun SettingsScreen(
     }
     var pendingSite by remember { mutableStateOf<Site?>(null) }
     var checkingSites by remember { mutableStateOf(false) }
+    var sourceHealth by remember { mutableStateOf(store.sourceHealth()) }
+    var checkingSources by remember { mutableStateOf(false) }
+    var selectedSources by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmBatchSources by remember { mutableStateOf(false) }
+    var selectedSites by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmBatchSites by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var speed by remember { mutableStateOf(store.defaultSpeed) }
     var buffer by remember { mutableIntStateOf(store.bufferSeconds) }
@@ -1396,17 +1528,80 @@ fun SettingsScreen(
             }
         }
         notice?.let { item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) } }
-        item { Text("源配置（${entries.size} 条 · 点选切换 · 可删除）",
-            fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+        item {
+            Column {
+                Text("源配置（${entries.size} 条 · 点选切换 · 可批量删除）",
+                    fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("自动提示可用性：可用保留，不可用不导入。当前源不可用会自动切换到可用源。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 8.dp)) {
+                    Chip(if (checkingSources) "检测中…" else "重新检测可用性") {
+                        if (!checkingSources && entries.isNotEmpty()) {
+                            checkingSources = true
+                            scope.launch {
+                                val results = coroutineScope {
+                                    entries.map { entry -> async(Dispatchers.IO) {
+                                        val start = System.currentTimeMillis()
+                                        val ok = runCatching {
+                                            val raw = Http.get(entry.url, 8000)
+                                            runCatching { ConfigParser.parse(entry.url, raw) }
+                                                .recoverCatching {
+                                                    if (it is MultiWarehouseException) null
+                                                    else throw it
+                                                }.getOrThrow()
+                                        }.isSuccess
+                                        entry to if (ok)
+                                            System.currentTimeMillis() - start else -1L
+                                    } }.awaitAll()
+                                }
+                                results.forEach { (e, ms) -> store.saveSourceHealth(e.url, ms) }
+                                sourceHealth = store.sourceHealth()
+                                checkingSources = false
+                                val okCount = results.count { it.second >= 0 }
+                                val activeBad = results.any {
+                                    it.first.url == store.activeConfigUrl && it.second < 0 }
+                                val firstOk = results.firstOrNull { it.second >= 0 }?.first
+                                notice = "检测完成：可用 $okCount 条，不可用 ${results.size - okCount} 条" +
+                                    if (activeBad && firstOk != null)
+                                        "。当前源不可用，正在自动切换到「${firstOk.name}」" else ""
+                                if (activeBad && firstOk != null) onLoadConfig(firstOk.url)
+                            }
+                        }
+                    }
+                    Chip("全选") { selectedSources = entries.map { it.url }.toSet() }
+                    Chip("反选") {
+                        selectedSources = entries.map { it.url }.toSet() - selectedSources
+                    }
+                    Chip("批量删除（${selectedSources.size}）") {
+                        if (selectedSources.isNotEmpty()) confirmBatchSources = true
+                    }
+                }
+            }
+        }
         if (entries.isEmpty()) {
             item { Text("还没有源配置。导入多仓或整份源清单后会出现在这里。",
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f)) }
         } else {
             items(entries, key = { it.url }) { entry ->
+                val ms = sourceHealth[entry.url]
                 SourceRow(entry.name, entry.url, entry.multi,
                     active = store.activeConfigUrl == entry.url,
-                    onClick = { onLoadConfig(entry.url) },
+                    status = when { ms == null -> "未检测"; ms < 0 -> "不可用"; else -> "可用" },
+                    checked = if (selectedSources.isEmpty()) null
+                        else entry.url in selectedSources,
+                    onClick = {
+                        if (selectedSources.isNotEmpty())
+                            selectedSources = if (entry.url in selectedSources)
+                                selectedSources - entry.url else selectedSources + entry.url
+                        else onLoadConfig(entry.url)
+                    },
+                    onToggleCheck = {
+                        selectedSources = if (entry.url in selectedSources)
+                            selectedSources - entry.url else selectedSources + entry.url
+                    },
                     onDelete = { pendingSource = entry })
             }
         }
@@ -1434,7 +1629,7 @@ fun SettingsScreen(
                             results.forEach { (k, ms) -> store.saveSiteHealth(config.url, k, ms) }
                             siteHealth = store.siteHealth(config.url)
                             checkingSites = false
-                            notice = "检测完成：成功 ${results.count { it.second >= 0 }} 个，失败 ${results.count { it.second < 0 }} 个"
+                            notice = "检测完成：可用 ${results.count { it.second >= 0 }} 个，不可用 ${results.count { it.second < 0 }} 个"
                         }
                     }
                 }
@@ -1449,6 +1644,17 @@ fun SettingsScreen(
                 .sortedBy { val ms = siteHealth[it.key]
                     when { ms == null -> Long.MAX_VALUE / 2; ms < 0 -> Long.MAX_VALUE; else -> ms } }
             item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip("全选站点") { selectedSites = visible.map { it.key }.toSet() }
+                    Chip("反选") {
+                        selectedSites = visible.map { it.key }.toSet() - selectedSites
+                    }
+                    Chip("批量删除站点（${selectedSites.size}）") {
+                        if (selectedSites.isNotEmpty()) confirmBatchSites = true
+                    }
+                }
+            }
+            item {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(if (isTv) 220.dp else 150.dp),
                     modifier = Modifier.height(if (isTv) 420.dp else 380.dp),
@@ -1459,8 +1665,8 @@ fun SettingsScreen(
                         val ms = siteHealth[site.key]
                         val status = when {
                             ms == null -> "未检测"
-                            ms < 0 -> "失败"
-                            else -> "成功"
+                            ms < 0 -> "不可用"
+                            else -> "可用"
                         }
                         Column(Modifier.clip(RoundedCornerShape(10.dp))
                             .background(MaterialTheme.colorScheme.surface).padding(10.dp)) {
@@ -1471,6 +1677,11 @@ fun SettingsScreen(
                                     MaterialTheme.colorScheme.error
                                 else MaterialTheme.colorScheme.primary)
                             Row {
+                                TextButton(onClick = {
+                                    selectedSites = if (site.key in selectedSites)
+                                        selectedSites - site.key else selectedSites + site.key
+                                }) { Text(if (site.key in selectedSites) "☑ 已勾选" else "☐ 勾选",
+                                    fontSize = 12.sp) }
                                 TextButton(onClick = {
                                     scope.launch {
                                         val ok = withContext(Dispatchers.IO) {
@@ -1614,7 +1825,7 @@ fun SettingsScreen(
             }
         }
         item {
-            Text("影视盒子 v1.2 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
+            Text("影视盒子 v1.3 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
         }
@@ -1646,6 +1857,43 @@ fun SettingsScreen(
                 hidden = store.hiddenSites(); pendingSite = null
                 notice = "已删除站点「${site.name}」"
             }, onDismiss = { pendingSite = null })
+    }
+    if (confirmBatchSources) {
+        val targets = entries.filter { it.url in selectedSources }
+        ConfirmDialog("批量删除源配置？",
+            "确定删除 ${targets.size} 条源配置吗？\n" +
+                targets.take(5).joinToString("、") { it.name } +
+                if (targets.size > 5) " 等 ${targets.size} 条" else "",
+            confirm = "批量删除",
+            onConfirm = {
+                val remaining = entries.filterNot { it.url in selectedSources }
+                val wasActive = store.activeConfigUrl in selectedSources
+                entries = remaining; store.sourceEntries = remaining
+                store.configUrls = store.configUrls.filterNot { it in selectedSources }
+                store.removeSourceHealth(selectedSources)
+                sourceHealth = store.sourceHealth()
+                selectedSources = emptySet(); confirmBatchSources = false
+                if (wasActive) {
+                    if (remaining.isNotEmpty()) {
+                        notice = "已批量删除，正在切换到「${remaining.first().name}」"
+                        onLoadConfig(remaining.first().url)
+                    } else { store.activeConfigUrl = ""; onClearConfig() }
+                } else notice = "已批量删除 ${targets.size} 条源配置"
+            }, onDismiss = { confirmBatchSources = false })
+    }
+    if (confirmBatchSites && config != null) {
+        val targets = config.sites.filter { it.key in selectedSites }
+        ConfirmDialog("批量删除站点？",
+            "确定删除 ${targets.size} 个站点吗？删后首页不出现，下面可恢复。\n" +
+                targets.take(5).joinToString("、") { it.name } +
+                if (targets.size > 5) " 等 ${targets.size} 个" else "",
+            confirm = "批量删除",
+            onConfirm = {
+                store.hideSites(config.url, targets.map { it.key to it.name })
+                hidden = store.hiddenSites()
+                selectedSites = emptySet(); confirmBatchSites = false
+                notice = "已批量删除 ${targets.size} 个站点"
+            }, onDismiss = { confirmBatchSites = false })
     }
     confirmAction?.let { action ->
         ConfirmDialog(
@@ -1784,7 +2032,9 @@ fun ImportScreen(
 @Composable
 fun SourceRow(
     name: String, url: String, multi: Boolean, active: Boolean,
-    onClick: () -> Unit, onDelete: (() -> Unit)?
+    onClick: () -> Unit, onDelete: (() -> Unit)?,
+    status: String? = null, checked: Boolean? = null,
+    onToggleCheck: (() -> Unit)? = null
 ) {
     var focused by remember { mutableStateOf(false) }
     Row(
@@ -1798,10 +2048,18 @@ fun SourceRow(
             .clickable { onClick() }.padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (onToggleCheck != null) {
+            TextButton(onClick = onToggleCheck) {
+                Text(if (checked == true) "☑" else "☐", fontSize = 18.sp,
+                    color = if (focused) Color(0xFF1A1405)
+                        else MaterialTheme.colorScheme.primary)
+            }
+        }
         Column(Modifier.weight(1f)) {
             Text(
                 (if (multi) "多仓 · " else "单源 · ") + name +
-                    if (active) "（当前）" else "",
+                    if (active) "（当前）" else "" +
+                    if (status != null) " · $status" else "",
                 fontSize = 16.sp, fontWeight = FontWeight.Bold,
                 color = if (focused) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface
             )

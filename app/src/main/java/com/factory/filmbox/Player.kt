@@ -82,6 +82,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     var positionMs by remember { mutableLongStateOf(request.startPositionMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var playing by remember { mutableStateOf(true) }
+    var retriedAlt by remember { mutableStateOf(false) }
 
     val player = remember {
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -105,17 +106,26 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     fun playAt(i: Int, resumeMs: Long = 0) {
         if (request.episodes.isEmpty()) return
         index = i.coerceIn(0, request.episodes.size - 1)
-        error = null
+        error = null; retriedAlt = false
         val url = request.episodes[index].second
         val item = MediaItem.fromUri(url)
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
-            .setDefaultRequestProperties(request.headers)
-        val source = if (url.contains(".m3u8", ignoreCase = true)) {
+            .setDefaultRequestProperties(
+                buildMap {
+                    runCatching {
+                        val u = java.net.URL(url)
+                        put("Referer", "${u.protocol}://${u.host}/")
+                    }
+                    putAll(request.headers)
+                })
+        val lower = url.lowercase()
+        val source = if (lower.contains(".m3u8") || lower.contains("/hls/") ||
+            lower.contains("m3u8")) {
             HlsMediaSource.Factory(httpFactory).createMediaSource(item)
         } else {
-            ProgressiveMediaSource.Factory(httpFactory).createMediaSource(item)
+            DefaultMediaSourceFactory(httpFactory).createMediaSource(item)
         }
         player.setMediaSource(source)
         player.setPlaybackSpeed(speed)
@@ -131,7 +141,25 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         if (!isTv) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         val listener = object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
-                error = "播放失败：${e.errorCodeName}。可换一集/换线路，或检查片源是否失效。"
+                // 无扩展名流常被误判：先换一种源类型重试一次，再提示换线路
+                val url = request.episodes.getOrNull(index)?.second.orEmpty()
+                if (!retriedAlt && url.startsWith("http")) {
+                    retriedAlt = true
+                    val httpFactory = DefaultHttpDataSource.Factory()
+                        .setUserAgent("Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
+                        .setAllowCrossProtocolRedirects(true)
+                        .setDefaultRequestProperties(request.headers)
+                    val item = MediaItem.fromUri(url)
+                    val alt = if (url.lowercase().contains(".m3u8"))
+                        ProgressiveMediaSource.Factory(httpFactory).createMediaSource(item)
+                    else HlsMediaSource.Factory(httpFactory).createMediaSource(item)
+                    player.setMediaSource(alt); player.prepare()
+                    player.playWhenReady = true
+                    error = "播放重试中（换一种流类型）…"
+                } else {
+                    error = "播放失败：${e.errorCodeName}。已重试，返回换线路/换站点，或检查片源是否失效。"
+                    showControls = true
+                }
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED && !request.isLive &&
