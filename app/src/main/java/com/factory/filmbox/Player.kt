@@ -1,7 +1,9 @@
 package com.factory.filmbox
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -10,6 +12,8 @@ import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.aspectRatio
@@ -148,6 +152,22 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     var castSearching by remember { mutableStateOf(false) }
     var castTarget by remember { mutableStateOf<CastDevice?>(null) }
     var castMsg by remember { mutableStateOf<String?>(null) }
+    var brightness by remember { mutableFloatStateOf(0.7f) }
+    var showBrightness by remember { mutableStateOf(false) }
+    val audioManager = remember {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+    var volume by remember { mutableFloatStateOf(
+        audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() /
+            audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)) }
+    var showVolume by remember { mutableStateOf(false) }
+    fun applyVolume(v: Float) {
+        volume = v.coerceIn(0f, 1f)
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC,
+            (volume * max).toInt().coerceIn(0, max), 0)
+        showVolume = true
+    }
 
     val player = remember(playerGen) {
         PlayerHolder.player?.takeIf { PlayerHolder.softDecode == softDecode }?.let { return@remember it }
@@ -334,6 +354,9 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                 player.release()
             }
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            activity?.window?.attributes = activity.window.attributes.apply {
+                screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            }
             @Suppress("DEPRECATION")
             activity?.window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
             if (!isTv) activity?.requestedOrientation =
@@ -378,6 +401,19 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         }
     }
 
+    // 只调本应用窗口亮度，不改系统；退出播放页恢复
+    LaunchedEffect(brightness) {
+        val activity = context as? Activity
+        activity?.window?.attributes = activity.window.attributes.apply {
+            screenBrightness = brightness.coerceIn(0.05f, 1f)
+        }
+    }
+    LaunchedEffect(showBrightness) {
+        if (showBrightness) { delay(1200); showBrightness = false }
+    }
+    LaunchedEffect(showVolume) {
+        if (showVolume) { delay(1200); showVolume = false }
+    }
     LaunchedEffect(showControls) {
         if (showControls) {
             delay(6000)
@@ -448,6 +484,53 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             modifier = Modifier.fillMaxSize().clickable { if (!portrait) showControls = !showControls }
         )
 
+        if (!isTv) {
+            Box(
+                Modifier.align(Alignment.CenterStart).fillMaxWidth(0.35f)
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { change, dragAmount ->
+                            change.consume()
+                            brightness = (brightness - dragAmount / 600f).coerceIn(0.05f, 1f)
+                            showBrightness = true
+                        }
+                    }
+            )
+        }
+        if (!isTv) {
+            Box(
+                Modifier.align(Alignment.CenterEnd).fillMaxWidth(0.35f)
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { change, dragAmount ->
+                            change.consume()
+                            applyVolume(volume - dragAmount / 600f)
+                        }
+                    }
+            )
+        }
+        if (showVolume) {
+            Box(
+                Modifier.align(Alignment.Center)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 22.dp, vertical = 14.dp)
+            ) {
+                Text("音量 ${(volume * 100).toInt()}%", color = Color.White,
+                    fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        if (showBrightness) {
+            Box(
+                Modifier.align(Alignment.Center)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 22.dp, vertical = 14.dp)
+            ) {
+                Text("亮度 ${(brightness * 100).toInt()}%", color = Color.White,
+                    fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            }
+        }
         (scrubMs ?: pendingSeekMs)?.let { preview ->
             Box(
                 Modifier.align(Alignment.Center)
@@ -525,6 +608,38 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                             color = Color(0xFFCCCCCC), fontSize = 13.sp
                         )
                     }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("亮度 ${(brightness * 100).toInt()}%", color = Color.White, fontSize = 13.sp)
+                    Slider(
+                        value = brightness,
+                        onValueChange = { brightness = it; showBrightness = true },
+                        valueRange = 0.05f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color(0xFFF5B544),
+                            activeTrackColor = Color(0xFFF5B544),
+                            inactiveTrackColor = Color(0xFF555B68)
+                        ),
+                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp)
+                    )
+                    Text(if (isTv) "菜单键呼出后方向键调" else "左侧上下滑也可调",
+                        color = Color(0xFFCCCCCC), fontSize = 11.sp)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("音量 ${(volume * 100).toInt()}%", color = Color.White, fontSize = 13.sp)
+                    Slider(
+                        value = volume,
+                        onValueChange = { applyVolume(it) },
+                        valueRange = 0f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color(0xFFF5B544),
+                            activeTrackColor = Color(0xFFF5B544),
+                            inactiveTrackColor = Color(0xFF555B68)
+                        ),
+                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp)
+                    )
+                    Text(if (isTv) "遥控器音量键也可调" else "右侧上下滑也可调",
+                        color = Color(0xFFCCCCCC), fontSize = 11.sp)
                 }
                 FlowRow(
                     Modifier.padding(top = 8.dp),
