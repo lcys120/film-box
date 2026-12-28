@@ -191,6 +191,59 @@ fun FilmBoxRoot(isTv: Boolean) {
 }
 
 @Composable
+fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var progress by remember { mutableStateOf<Int?>(null) }
+    var msg by remember { mutableStateOf<String?>(null) }
+    var downloaded by remember { mutableStateOf<java.io.File?>(null) }
+    fun startDownload() {
+        if (progress != null || downloaded != null) return
+        progress = 0; msg = null
+        scope.launch {
+            try {
+                downloaded = withContext(Dispatchers.IO) {
+                    AppUpdate.download(context, info) { p -> progress = p }
+                }
+                progress = null
+                msg = "新版已自动下载好，点「立即安装」升级（系统会让你确认）。"
+            } catch (e: Exception) {
+                progress = null
+                msg = "自动下载失败：${e.message ?: "网络问题"}。可点重试，不影响继续看。"
+            }
+        }
+    }
+    LaunchedEffect(info.version) { if (autoDownload) startDownload() }
+    AlertDialog(
+        onDismissRequest = { if (progress == null) onDismiss() },
+        title = { Text("发现新版 v${info.version}") },
+        text = {
+            Column {
+                Text(info.notes.ifBlank { "有新版本可用，建议更新。" }, fontSize = 13.sp)
+                progress?.let {
+                    Spacer(Modifier.height(12.dp))
+                    LinearProgressIndicator(progress = { it / 100f }, Modifier.fillMaxWidth())
+                    Text("下载中 $it%", fontSize = 12.sp)
+                }
+                msg?.let { Spacer(Modifier.height(8.dp)); Text(it, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = progress == null, onClick = {
+                val file = downloaded
+                if (file != null) {
+                    val hint = AppUpdate.install(context, file)
+                    if (hint != null) msg = hint else onDismiss()
+                } else startDownload()
+            }) { Text(if (downloaded != null) "立即安装" else "下载并安装") }
+        },
+        dismissButton = {
+            TextButton(enabled = progress == null, onClick = onDismiss) { Text("以后再说") }
+        }
+    )
+}
+
+@Composable
 fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onTheme: (Boolean) -> Unit, onBigText: (Boolean) -> Unit) {
     val scope = rememberCoroutineScope()
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
@@ -198,6 +251,14 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
     var loading by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var warehouses by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    LaunchedEffect(Unit) {
+        if (store.autoUpdate) {
+            updateInfo = withContext(Dispatchers.IO) {
+                runCatching { AppUpdate.check() }.getOrNull()
+            }
+        }
+    }
 
     // 探测一条源是否可用：能拉取并解析出配置（或多仓仓库列表）才算可用
     suspend fun probeSource(url: String): Pair<BoxConfig?, List<Pair<String, String>>> {
@@ -340,6 +401,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
         screen = Screen.Home
     }
 
+    updateInfo?.let { info -> UpdateDialog(info, autoDownload = true) { updateInfo = null } }
     var beforePlay by remember { mutableStateOf<Screen>(Screen.Home) }
     LaunchedEffect(screen) { if (screen !is Screen.Play) beforePlay = screen }
     val current = screen
@@ -2076,6 +2138,44 @@ fun SettingsScreen(
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                 )
+            }
+        }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                Text("应用更新", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                Text("当前版本 v${AppUpdate.CURRENT}。新版在 GitHub Releases 发布，点检查更新有新版会弹窗下载安装。",
+                    fontSize = 13.sp)
+                Spacer(Modifier.height(10.dp))
+                var checkingUpdate by remember { mutableStateOf(false) }
+                var updateMsg by remember { mutableStateOf<String?>(null) }
+                var foundUpdate by remember { mutableStateOf<UpdateInfo?>(null) }
+                var autoUpd by remember { mutableStateOf(store.autoUpdate) }
+                val updScope = rememberCoroutineScope()
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Chip(if (checkingUpdate) "检查中…" else "检查更新") {
+                        if (!checkingUpdate) {
+                            checkingUpdate = true; updateMsg = null
+                            updScope.launch {
+                                try {
+                                    val info = withContext(Dispatchers.IO) { AppUpdate.check() }
+                                    if (info == null) updateMsg = "已是最新版 v${AppUpdate.CURRENT}"
+                                    else foundUpdate = info
+                                } catch (e: Exception) {
+                                    updateMsg = "检查更新失败：${e.message ?: "网络问题"}，稍后再试，不影响使用。"
+                                } finally { checkingUpdate = false }
+                            }
+                        }
+                    }
+                    Chip("启动自动检查", selected = autoUpd) {
+                        autoUpd = !autoUpd; store.autoUpdate = autoUpd
+                    }
+                }
+                updateMsg?.let {
+                    Spacer(Modifier.height(8.dp)); Text(it, fontSize = 13.sp)
+                }
+                foundUpdate?.let { info -> UpdateDialog(info) { foundUpdate = null } }
             }
         }
         item {
