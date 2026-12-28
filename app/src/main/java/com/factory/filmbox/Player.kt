@@ -3,12 +3,18 @@ package com.factory.filmbox
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.view.KeyEvent
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +26,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -56,6 +64,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 
@@ -73,6 +82,7 @@ data class PlayRequest(
  * Full-screen player: Media3 ExoPlayer (HLS + progressive), speed control,
  * episode/channel switching, resume position, D-pad channel change on TV.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -> Unit) {
     val context = LocalContext.current
@@ -82,8 +92,15 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     var showControls by remember { mutableStateOf(true) }
     var positionMs by remember { mutableLongStateOf(request.startPositionMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
+    var bufferedMs by remember { mutableLongStateOf(0L) }
+    var scrubMs by remember { mutableStateOf<Long?>(null) }
     var playing by remember { mutableStateOf(true) }
     var retriedAlt by remember { mutableStateOf(false) }
+    // 手机默认竖屏播放，手动点「横屏」才横屏全屏；TV 保持横屏大屏
+    var landscapeMode by remember { mutableStateOf(isTv) }
+    val portrait = !isTv && !landscapeMode
+    // 画面比例：0适应 1裁剪填满 2拉伸，横屏/TV 全屏铺满
+    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) }
 
     val player = remember {
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -139,7 +156,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     DisposableEffect(Unit) {
         val activity = context as? Activity
         val oldOrientation = activity?.requestedOrientation
-        if (!isTv) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        if (!isTv) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         // 播放不息屏（点播/直播一样），退出播放页释放
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val listener = object : Player.Listener {
@@ -180,6 +197,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             player.removeListener(listener)
             player.release()
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            @Suppress("DEPRECATION")
+            activity?.window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
             if (!isTv) activity?.requestedOrientation =
                 oldOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
@@ -190,16 +209,29 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             delay(1000)
             positionMs = player.currentPosition.coerceAtLeast(0)
             durationMs = player.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
+            bufferedMs = player.bufferedPosition.coerceAtLeast(0)
             if (positionMs > 0 && !request.isLive) request.onProgress(index, positionMs)
         }
     }
 
-    LaunchedEffect(playing) {
+    // 播放页全程不息屏（暂停也不释放，退出才释放）；切横竖屏重新应用
+    // 横屏/TV 真全屏：隐藏状态栏与导航栏，画面铺满；竖屏恢复系统栏
+    LaunchedEffect(landscapeMode) {
         val activity = context as? Activity
-        if (playing) activity?.window?.addFlags(
-            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        else activity?.window?.clearFlags(
-            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val decor = activity?.window?.decorView
+        if (landscapeMode) {
+            @Suppress("DEPRECATION")
+            decor?.systemUiVisibility = (View.SYSTEM_UI_FLAG_FULLSCREEN
+                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+        } else {
+            @Suppress("DEPRECATION")
+            decor?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        }
     }
 
     LaunchedEffect(showControls) {
@@ -213,8 +245,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
 
     val rootFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { rootFocus.requestFocus() } }
-    Box(
-        Modifier
+    val rootModifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .focusRequester(rootFocus)
@@ -254,19 +285,23 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     else -> false
                 }
             }
-    ) {
+    val videoContent: @Composable () -> Unit = {
+      Box(Modifier.fillMaxSize()) {
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     this.player = player
                     useController = false
+                    setResizeMode(resizeMode)
+                    keepScreenOn = true
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 }
             },
-            modifier = Modifier.fillMaxSize().clickable { showControls = !showControls }
+            update = { it.setResizeMode(resizeMode); it.keepScreenOn = true },
+            modifier = Modifier.fillMaxSize().clickable { if (!portrait) showControls = !showControls }
         )
 
         if (error != null) {
@@ -282,11 +317,11 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                 }
             }
         }
-
-        if (showControls) {
+      }
+    }
+    val controlsContent: @Composable (Modifier) -> Unit = { controlsModifier ->
             Column(
-                Modifier
-                    .align(Alignment.BottomCenter)
+                controlsModifier
                     .fillMaxWidth()
                     .background(Color(0xCC000000))
                     .padding(horizontal = 16.dp, vertical = 10.dp)
@@ -296,16 +331,38 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     color = Color.White, fontSize = if (isTv) 20.sp else 16.sp,
                     fontWeight = FontWeight.Bold, maxLines = 1
                 )
-                if (!request.isLive) {
-                    Text(
-                        "${fmtTime(positionMs)} / ${fmtTime(durationMs)}",
-                        color = Color(0xFFCCCCCC), fontSize = 13.sp
+                if (request.isLive) {
+                    Text("● 直播", color = Color(0xFFF5B544), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                } else {
+                    // 播放进度条：可拖动，显示已播/总时长与缓冲进度
+                    val shownMs = scrubMs ?: positionMs
+                    Slider(
+                        value = if (durationMs > 0) shownMs.toFloat() / durationMs else 0f,
+                        onValueChange = { v -> scrubMs = (v * durationMs).toLong() },
+                        onValueChangeFinished = {
+                            scrubMs?.let { player.seekTo(it) }
+                            scrubMs = null
+                            showControls = true
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color(0xFFF5B544),
+                            activeTrackColor = Color(0xFFF5B544),
+                            inactiveTrackColor = Color(0xFF555B68)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
                     )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(fmtTime(shownMs), color = Color.White, fontSize = 13.sp)
+                        Text(
+                            "缓冲 ${fmtTime(bufferedMs)} / ${fmtTime(durationMs)}",
+                            color = Color(0xFFCCCCCC), fontSize = 13.sp
+                        )
+                    }
                 }
-                Row(
+                FlowRow(
                     Modifier.padding(top = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     ControlChip(if (playing) "暂停" else "播放") {
                         if (player.isPlaying) player.pause() else player.play()
@@ -324,15 +381,47 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                             player.setPlaybackSpeed(s)
                         }
                     }
+                    ControlChip(
+                        when (resizeMode) {
+                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "填满"
+                            AspectRatioFrameLayout.RESIZE_MODE_FILL -> "拉伸"
+                            else -> "适应"
+                        }
+                    ) {
+                        resizeMode = when (resizeMode) {
+                            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        }
+                    }
+                    if (!isTv) ControlChip(if (landscapeMode) "竖屏" else "横屏") {
+                        landscapeMode = !landscapeMode
+                        showControls = true
+                        (context as? Activity)?.requestedOrientation =
+                            if (landscapeMode) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
                     ControlChip("返回") { onBack() }
                 }
                 if (request.episodes.size > 1) {
-                    LazyRow(
-                        Modifier.padding(top = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        itemsIndexed(request.episodes) { i, ep ->
-                            ControlChip(ep.first, selected = i == index) { playAt(i) }
+                    if (portrait) {
+                        FlowRow(
+                            Modifier.padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            request.episodes.forEachIndexed { i, ep ->
+                                ControlChip(ep.first, selected = i == index) { playAt(i) }
+                            }
+                        }
+                    } else {
+                        LazyRow(
+                            Modifier.padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            itemsIndexed(request.episodes) { i, ep ->
+                                ControlChip(ep.first, selected = i == index) { playAt(i) }
+                            }
                         }
                     }
                 }
@@ -340,6 +429,19 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     Text("遥控器：上下换台 · 左右快进退 · 确定/菜单键呼出控制条 · 返回键退出", color = Color(0xFF999999), fontSize = 12.sp)
                 }
             }
+    }
+    if (portrait) {
+        // 竖屏：视频在上（16:9），选集/线路/控制在下可滚动
+        Column(rootModifier) {
+            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f)) { videoContent() }
+            controlsContent(
+                Modifier.weight(1f).verticalScroll(rememberScrollState())
+            )
+        }
+    } else {
+        Box(rootModifier) {
+            videoContent()
+            if (showControls) controlsContent(Modifier.align(Alignment.BottomCenter))
         }
     }
 }
