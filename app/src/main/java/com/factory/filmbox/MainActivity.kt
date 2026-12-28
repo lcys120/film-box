@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -57,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -70,6 +72,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -118,6 +122,8 @@ sealed interface Screen {
     data object Settings : Screen
     data object Import : Screen
     data object ScanQr : Screen
+    data object PushReceive : Screen
+    data class PushToTv(val url: String) : Screen
     data class SiteHome(val site: Site) : Screen
     data class Search(val keyword: String) : Screen
     data class Detail(val site: Site, val vod: Vod) : Screen
@@ -198,6 +204,23 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
         }
     }
 
+    // 手机推送过来的文本：单条地址直接导入，整份清单存源列表并导入多仓优先的第一条
+    fun handlePush(text: String): String {
+        val parsed = SourceListParser.parse(text)
+        val single = text.lines().count { it.isNotBlank() } == 1 &&
+            text.trim().startsWith("http") && !text.trim().contains(" ")
+        return when {
+            single -> { loadConfig(text.trim()); "已收到配置地址，电视正在导入。" }
+            parsed.isNotEmpty() -> {
+                store.sourceEntries = (parsed + store.sourceEntries).distinctBy { it.url }
+                    .sortedWith(compareByDescending<SourceEntry> { it.multi })
+                loadConfig(parsed.first().url)
+                "已收到 ${parsed.size} 条源（多仓在前），电视正在导入「${parsed.first().name}」，其余在导入页自由切换。"
+            }
+            else -> "没识别到源地址，请粘贴单条配置地址或整份源清单再推送。"
+        }
+    }
+
     LaunchedEffect(Unit) {
         val active = store.activeConfigUrl.ifBlank { store.configUrls.firstOrNull() ?: "" }
         if (active.isNotBlank()) loadConfig(active, save = false)
@@ -228,8 +251,12 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                 Text(if (isTv) "TV版 v1.1" else "v1.1", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 Spacer(Modifier.height(12.dp))
-                tabs.forEach { (label, target) ->
-                    NavItem(label, selected = screen == target, big = isTv) { screen = target }
+                val firstNavFocus = remember { FocusRequester() }
+                LaunchedEffect(Unit) { if (isTv) runCatching { firstNavFocus.requestFocus() } }
+                tabs.forEachIndexed { i, (label, target) ->
+                    NavItem(label, selected = screen == target, big = isTv,
+                        modifier = if (i == 0) Modifier.focusRequester(firstNavFocus) else Modifier
+                    ) { screen = target }
                 }
                 Spacer(Modifier.weight(1f))
             }
@@ -288,9 +315,20 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                     Screen.Import -> ImportScreen(isTv, store, warehouses,
                         onImport = { loadConfig(it) },
                         onScan = { screen = Screen.ScanQr },
+                        onPushReceive = { screen = Screen.PushReceive },
                         onBack = { screen = Screen.Home })
+                    Screen.PushReceive -> PushReceiveScreen(
+                        onPush = { handlePush(it) },
+                        onBack = { screen = Screen.Import })
+                    is Screen.PushToTv -> PushToTvScreen(s.url, store,
+                        onBack = { screen = Screen.Import })
                     Screen.ScanQr -> ScanQrScreen(
-                        onResult = { loadConfig(it) },
+                        onResult = { value ->
+                            // 扫到电视的推送二维码就进推送页，普通配置二维码照常导入
+                            if (Regex("https?://[^/]+/\\?t=\\d+").containsMatchIn(value))
+                                screen = Screen.PushToTv(value)
+                            else loadConfig(value)
+                        },
                         onBack = { screen = Screen.Import })
                     is Screen.SiteHome -> SiteHomeScreen(isTv, s.site, config?.spider.orEmpty(),
                         onVod = { screen = Screen.Detail(s.site, it) },
@@ -320,10 +358,10 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
 }
 
 @Composable
-fun NavItem(label: String, selected: Boolean, big: Boolean, onClick: () -> Unit) {
+fun NavItem(label: String, selected: Boolean, big: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Box(
-        Modifier.clip(RoundedCornerShape(10.dp))
+        modifier.clip(RoundedCornerShape(10.dp))
             .background(
                 when {
                     focused -> Color(0xFFF5B544)
@@ -332,7 +370,6 @@ fun NavItem(label: String, selected: Boolean, big: Boolean, onClick: () -> Unit)
                 }
             )
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable { onClick() }
             .padding(horizontal = 16.dp, vertical = if (big) 14.dp else 10.dp)
     ) {
@@ -356,7 +393,6 @@ fun Chip(text: String, selected: Boolean = false, onClick: () -> Unit) {
             )
             .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f), RoundedCornerShape(20.dp))
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
@@ -404,7 +440,6 @@ fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
                 RoundedCornerShape(10.dp)
             )
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable { onClick() }
             .padding(4.dp)
     ) {
@@ -991,7 +1026,6 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store, onPlay: (PlayReq
                             .background(if (focused) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.surface)
                             .onFocusChanged { focused = it.isFocused }
-                            .focusable()
                             .clickable {
                                 val eps = shown.map { it.name to it.url }
                                 onPlay(PlayRequest(
@@ -1198,7 +1232,6 @@ fun SettingsScreen(
                     "弹幕开关与弹幕源",
                     "网盘播放（阿里/夸克等）与解析接口",
                     "DLNA 投屏到电视",
-                    "手机扫码推送配置到 TV（当前手机可扫码导入、TV 可粘贴导入）"
                 ).forEach {
                     Text("· $it —— 规划中", fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
@@ -1227,7 +1260,8 @@ fun SettingsScreen(
 @Composable
 fun ImportScreen(
     isTv: Boolean, store: Store, warehouses: List<Pair<String, String>>,
-    onImport: (String) -> Unit, onScan: () -> Unit, onBack: () -> Unit
+    onImport: (String) -> Unit, onScan: () -> Unit,
+    onPushReceive: () -> Unit, onBack: () -> Unit
 ) {
     var url by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf(store.sourceEntries) }
@@ -1293,6 +1327,23 @@ fun ImportScreen(
                 }
             }
         }
+        item {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                Text("手机推送配置", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    if (isTv) "点下面按钮，电视显示二维码，手机扫码就能把配置推过来，不用遥控器打字。"
+                    else "电视上点「手机推送配置」显示二维码，用这里的扫码导入扫一下，就能把你的源列表一键推到电视；也可以用手机浏览器扫码粘贴推送。",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = onPushReceive) {
+                    Text(if (isTv) "显示推送二维码" else "本机接收推送")
+                }
+            }
+        }
         notice?.let { item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) } }
         if (warehouses.isNotEmpty()) {
             item { Text("这是多仓配置，选一个仓库导入：", fontWeight = FontWeight.Bold) }
@@ -1341,7 +1392,6 @@ fun SourceRow(
                 if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
                 RoundedCornerShape(10.dp))
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable { onClick() }.padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1442,5 +1492,103 @@ fun ScanQrScreen(onResult: (String) -> Unit, onBack: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(14.dp))
             )
         }
+    }
+}
+
+@Composable
+fun PushReceiveScreen(onPush: (String) -> String, onBack: () -> Unit) {
+    var address by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf("等待手机推送…（10 分钟后自动关闭）") }
+    DisposableEffect(Unit) {
+        address = runCatching {
+            PushServer.start { text ->
+                val result = onPush(text)
+                status = result
+                result
+            }
+        }.getOrElse { "启动失败：${it.message ?: it.javaClass.simpleName}" }
+        onDispose { PushServer.stop() }
+    }
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onBack) { Text("← 返回") }
+                Text("手机推送配置", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        item {
+            Text("手机和电视连同一个 Wi-Fi。用手机影视盒子「扫码导入」扫下面的码一键推送，" +
+                "或用手机浏览器扫码打开页面粘贴推送。只走局域网，不上传云端。",
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f))
+        }
+        if (address.startsWith("http")) {
+            item {
+                val bmp = remember(address) { runCatching { qrBitmap(address) }.getOrNull() }
+                if (bmp != null) {
+                    Image(bmp.asImageBitmap(), contentDescription = "推送二维码",
+                        modifier = Modifier.size(280.dp).clip(RoundedCornerShape(12.dp))
+                            .background(Color.White).padding(8.dp))
+                }
+            }
+            item { Text(address, fontSize = 15.sp, fontWeight = FontWeight.Bold) }
+        } else if (address.isNotBlank()) {
+            item { Text(address, color = MaterialTheme.colorScheme.error) }
+        }
+        item { Text(status, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary) }
+        item { Button(onClick = onBack) { Text("关闭推送") } }
+    }
+}
+
+@Composable
+fun PushToTvScreen(pushUrl: String, store: Store, onBack: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf(false) }
+    val entries = store.sourceEntries
+    fun payload(): String {
+        if (entries.isEmpty()) return store.activeConfigUrl
+        val multi = entries.filter { it.multi }
+        val single = entries.filter { !it.multi }
+        return buildString {
+            if (multi.isNotEmpty()) {
+                appendLine("一、多仓源")
+                multi.forEach { appendLine("${it.name} ${it.url}") }
+            }
+            if (single.isNotEmpty()) {
+                appendLine("二、单源")
+                single.forEach { appendLine("${it.name} ${it.url}") }
+            }
+        }.trim()
+    }
+    Column(Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← 返回") }
+            Text("推送配置到 TV", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        Text(
+            if (entries.isNotEmpty())
+                "已连上电视。点下面按钮，把你的 ${entries.size} 条源（多仓在前）一键推过去，电视自动导入第一条多仓。"
+            else if (store.activeConfigUrl.isNotBlank())
+                "已连上电视。点下面按钮，把当前配置推过去，电视自动导入。"
+            else "手机上还没有源，先在导入页导入源清单，再扫电视二维码推送。",
+            fontSize = 14.sp,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f)
+        )
+        if (entries.isNotEmpty() || store.activeConfigUrl.isNotBlank()) {
+            Button(enabled = !sending, onClick = {
+                sending = true; status = "正在推送…"
+                scope.launch {
+                    status = try {
+                        withContext(Dispatchers.IO) { pushToTv(pushUrl, payload()) }
+                    } catch (e: Exception) {
+                        "推送失败：${e.message ?: e.javaClass.simpleName}。确认手机和电视在同一个 Wi-Fi，电视推送页还开着。"
+                    } finally { sending = false }
+                }
+            }) { Text(if (sending) "推送中…" else "一键推送到电视") }
+        }
+        status?.let { Text(it, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary) }
     }
 }

@@ -33,6 +33,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -169,13 +171,25 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
 
     BackHandler { onBack() }
 
+    val rootFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { rootFocus.requestFocus() } }
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .focusRequester(rootFocus)
+            .focusable()
             .onPreviewKeyEvent { ev ->
                 if (ev.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+                // 控制条显示时方向键留给焦点移动选按钮；隐藏时上下换台/左右快进退
+                if (showControls && ev.key in listOf(
+                        Key.DirectionUp, Key.DirectionDown,
+                        Key.DirectionLeft, Key.DirectionRight
+                    )) return@onPreviewKeyEvent false
                 when (ev.key) {
+                    Key.DirectionCenter, Key.Enter -> {
+                        if (!showControls) { showControls = true; true } else false
+                    }
                     Key.DirectionUp -> {
                         if (request.isLive && index > 0) { playAt(index - 1); showControls = true; true }
                         else false
@@ -282,8 +296,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         }
                     }
                 }
-                if (isTv && request.isLive) {
-                    Text("遥控器上下键换台 · 返回键退出", color = Color(0xFF999999), fontSize = 12.sp)
+                if (isTv) {
+                    Text("遥控器：上下换台 · 左右快进退 · 确定/菜单键呼出控制条 · 返回键退出", color = Color(0xFF999999), fontSize = 12.sp)
                 }
             }
         }
@@ -299,16 +313,15 @@ fun ControlChip(text: String, selected: Boolean = false, onClick: () -> Unit) {
             .background(
                 when {
                     focused -> Color(0xFFF5B544)
-                    selected -> Color(0xFF7A0C12)
+                    selected -> Color(0xFFF5B544).copy(alpha = 0.45f)
                     else -> Color(0xFF2A2F3A)
                 }
             )
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
-        Text(text, color = Color.White, fontSize = 14.sp, maxLines = 1)
+        Text(text, color = if (focused) Color(0xFF1A1405) else Color.White, fontSize = 14.sp, maxLines = 1)
     }
 }
 

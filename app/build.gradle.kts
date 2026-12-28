@@ -81,4 +81,5 @@ dependencies {
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
     implementation("org.mozilla:rhino:1.7.15") // MPL-2.0, JS site engine
     implementation("org.jsoup:jsoup:1.17.2") // MIT, HTML parsing
+    implementation("com.google.zxing:core:3.5.3") // Apache-2.0, QR code generation
 }
