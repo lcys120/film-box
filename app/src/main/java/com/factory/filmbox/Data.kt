@@ -635,6 +635,10 @@ class Store(context: Context) {
         get() = prefs.getBoolean("big_text", false)
         set(v) = prefs.edit().putBoolean("big_text", v).apply()
 
+    var softDecode: Boolean
+        get() = prefs.getBoolean("soft_decode", false)
+        set(v) = prefs.edit().putBoolean("soft_decode", v).apply()
+
     var bufferSeconds: Int
         get() = prefs.getInt("buffer_s", 30)
         set(v) = prefs.edit().putInt("buffer_s", v).apply()

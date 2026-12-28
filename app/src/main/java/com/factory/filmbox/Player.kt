@@ -49,7 +49,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,7 +68,11 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -99,10 +111,35 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     // 手机默认竖屏播放，手动点「横屏」才横屏全屏；TV 保持横屏大屏
     var landscapeMode by remember { mutableStateOf(isTv) }
     val portrait = !isTv && !landscapeMode
-    // 画面比例：0适应 1裁剪填满 2拉伸，横屏/TV 全屏铺满
-    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) }
+    // 屏幕自适应：默认按屏幕/视频比例自动选（铺满且不变形，裁剪过多自动适应）
+    // 手动可切 自适应/适应/填满/拉伸
+    var resizeChoice by remember { mutableIntStateOf(-1) } // -1自适应
+    var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
+    val cfg = LocalConfiguration.current
+    val screenAspect = if (cfg.screenHeightDp > 0)
+        cfg.screenWidthDp.toFloat() / cfg.screenHeightDp else 16f / 9f
+    val resizeMode = when {
+        resizeChoice >= 0 -> resizeChoice
+        portrait -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        else -> {
+            val crop = maxOf(screenAspect, videoAspect) / minOf(screenAspect, videoAspect)
+            if (crop <= 1.22f) AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+    }
+    // 硬件加速默认硬解；设置可切软解；硬解失败自动降软解重建播放器
+    var softDecode by remember { mutableStateOf(store.softDecode) }
+    var playerGen by remember { mutableIntStateOf(0) }
+    var resumeAtMs by remember { mutableLongStateOf(request.startPositionMs) }
+    // DLNA 投屏
+    val scope = rememberCoroutineScope()
+    var showCast by remember { mutableStateOf(false) }
+    var castDevices by remember { mutableStateOf<List<CastDevice>>(emptyList()) }
+    var castSearching by remember { mutableStateOf(false) }
+    var castTarget by remember { mutableStateOf<CastDevice?>(null) }
+    var castMsg by remember { mutableStateOf<String?>(null) }
 
-    val player = remember {
+    val player = remember(playerGen) {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
@@ -115,7 +152,27 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                 2500, 5000
             )
             .build()
-        ExoPlayer.Builder(context)
+        val renderers = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        if (softDecode) {
+            // 软解兜底：优先软件解码器（老盒子/花屏时）
+            renderers.setMediaCodecSelector(object : MediaCodecSelector {
+                override fun getDecoderInfos(
+                    mimeType: String, requiresSecureDecoder: Boolean,
+                    requiresTunnelingDecoder: Boolean
+                ): List<MediaCodecInfo> {
+                    val all = MediaCodecUtil.getDecoderInfos(
+                        mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+                    return all.sortedBy { info ->
+                        val n = info.name.lowercase()
+                        if (n.startsWith("omx.google") || n.startsWith("c2.android") ||
+                            n.contains("sw") || n.contains("ffmpeg")) 0 else 1
+                    }
+                }
+            })
+        }
+        ExoPlayer.Builder(context, renderers)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .setLoadControl(loadControl)
             .build()
@@ -153,14 +210,35 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         playing = true
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(playerGen) {
         val activity = context as? Activity
         val oldOrientation = activity?.requestedOrientation
         if (!isTv) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         // 播放不息屏（点播/直播一样），退出播放页释放
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                if (videoSize.height > 0) {
+                    val a = videoSize.width.toFloat() / videoSize.height *
+                        if (videoSize.pixelWidthHeightRatio > 0) videoSize.pixelWidthHeightRatio else 1f
+                    if (a > 0.2f && a < 5f) videoAspect = a
+                }
+            }
             override fun onPlayerError(e: PlaybackException) {
+                val decoderError = e.errorCode in listOf(
+                    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                    PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+                    PlaybackException.ERROR_CODE_DECODING_FAILED,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                )
+                if (decoderError && !softDecode) {
+                    softDecode = true; store.softDecode = true
+                    resumeAtMs = player.currentPosition.coerceAtLeast(0)
+                    error = "硬件加速解码失败，已自动切换软解重试…"
+                    playerGen++
+                    return
+                }
                 // 无扩展名流常被误判：先换一种源类型重试一次，再提示换线路
                 val url = request.episodes.getOrNull(index)?.second.orEmpty()
                 if (!retriedAlt && url.startsWith("http")) {
@@ -191,7 +269,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
         }
         player.addListener(listener)
-        playAt(index, request.startPositionMs)
+        playAt(index, resumeAtMs)
         onDispose {
             request.onProgress(index, player.currentPosition.coerceAtLeast(0))
             player.removeListener(listener)
@@ -220,6 +298,12 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         val activity = context as? Activity
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val decor = activity?.window?.decorView
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            activity?.window?.attributes = activity.window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         if (landscapeMode) {
             @Suppress("DEPRECATION")
             decor?.systemUiVisibility = (View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -323,6 +407,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             Column(
                 controlsModifier
                     .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
                     .background(Color(0xCC000000))
                     .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
@@ -382,16 +467,35 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         }
                     }
                     ControlChip(
-                        when (resizeMode) {
+                        when (resizeChoice) {
+                            -1 -> "自适应"
                             AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "填满"
                             AspectRatioFrameLayout.RESIZE_MODE_FILL -> "拉伸"
                             else -> "适应"
                         }
                     ) {
-                        resizeMode = when (resizeMode) {
+                        resizeChoice = when (resizeChoice) {
+                            -1 -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                             AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                             AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            else -> -1
+                        }
+                    }
+                    ControlChip(if (softDecode) "软解" else "硬解") {
+                        softDecode = !softDecode
+                        store.softDecode = softDecode
+                        resumeAtMs = player.currentPosition.coerceAtLeast(0)
+                        error = if (softDecode) "已切软解兜底…" else "已切硬件加速…"
+                        playerGen++
+                    }
+                    ControlChip("投屏") {
+                        showCast = true; castMsg = null
+                        castSearching = true; castDevices = emptyList()
+                        scope.launch {
+                            val found = withContext(Dispatchers.IO) { DlnaCast.discover(context) }
+                            castDevices = found; castSearching = false
+                            if (found.isEmpty()) castMsg =
+                                "没发现电视/盒子。请确认电视已开机、和手机连同一 Wi-Fi，且电视支持 DLNA 投屏。"
                         }
                     }
                     if (!isTv) ControlChip(if (landscapeMode) "竖屏" else "横屏") {
@@ -429,6 +533,86 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     Text("遥控器：上下换台 · 左右快进退 · 确定/菜单键呼出控制条 · 返回键退出", color = Color(0xFF999999), fontSize = 12.sp)
                 }
             }
+    }
+    if (showCast) {
+        Box(
+            Modifier.fillMaxSize().background(Color(0xE6000000))
+                .windowInsetsPadding(WindowInsets.safeDrawing).padding(20.dp)
+        ) {
+            Column(
+                Modifier.align(Alignment.Center).fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("DLNA 投屏", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                when {
+                    castSearching -> Text("正在搜索同一 Wi-Fi 下的电视/盒子…", color = Color.White)
+                    castTarget != null -> {
+                        Text("已投屏到「${castTarget!!.name}」", color = Color(0xFFF5B544))
+                        castMsg?.let { Text(it, color = Color.White, fontSize = 13.sp) }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ControlChip("暂停") {
+                                scope.launch(Dispatchers.IO) { DlnaCast.pause(castTarget!!) }
+                            }
+                            ControlChip("继续") {
+                                scope.launch(Dispatchers.IO) { DlnaCast.resume(castTarget!!) }
+                            }
+                            ControlChip("-15秒") {
+                                val t = (positionMs - 15000).coerceAtLeast(0)
+                                scope.launch(Dispatchers.IO) { DlnaCast.seek(castTarget!!, t) }
+                            }
+                            ControlChip("+15秒") {
+                                val t = positionMs + 15000
+                                scope.launch(Dispatchers.IO) { DlnaCast.seek(castTarget!!, t) }
+                            }
+                            ControlChip("停止投屏") {
+                                val d = castTarget!!
+                                scope.launch(Dispatchers.IO) { DlnaCast.stop(d) }
+                                castTarget = null; castMsg = "已停止投屏"
+                            }
+                        }
+                    }
+                    else -> {
+                        castMsg?.let { Text(it, color = Color.White, fontSize = 14.sp) }
+                        castDevices.forEach { dev ->
+                            ControlChip(dev.name) {
+                                val url = request.episodes.getOrNull(index)?.second.orEmpty()
+                                if (!url.startsWith("http")) {
+                                    castMsg = "当前地址不能直接投屏，请先在本机播放成功再投。"
+                                } else {
+                                    castMsg = "正在投屏到「${dev.name}」…"
+                                    scope.launch {
+                                        val ok = withContext(Dispatchers.IO) {
+                                            DlnaCast.cast(dev, url,
+                                                "${request.title} ${request.episodes.getOrNull(index)?.first ?: ""}")
+                                        }
+                                        if (ok) {
+                                            castTarget = dev
+                                            castMsg = "投屏成功，可暂停/停止/快进退（设备支持范围内）"
+                                            if (positionMs > 5000 && !request.isLive) {
+                                                withContext(Dispatchers.IO) { DlnaCast.seek(dev, positionMs) }
+                                            }
+                                        } else castMsg = "投屏失败：设备拒绝或地址不可达，换个设备或检查同一 Wi-Fi。"
+                                    }
+                                }
+                            }
+                        }
+                        ControlChip("重新搜索") {
+                            castSearching = true; castMsg = null
+                            scope.launch {
+                                val found = withContext(Dispatchers.IO) { DlnaCast.discover(context) }
+                                castDevices = found; castSearching = false
+                                if (found.isEmpty()) castMsg =
+                                    "没发现电视/盒子。请确认电视已开机、和手机连同一 Wi-Fi，且电视支持 DLNA 投屏。"
+                            }
+                        }
+                    }
+                }
+                ControlChip("关闭") { showCast = false }
+            }
+        }
+        return
     }
     if (portrait) {
         // 竖屏：视频在上（16:9），选集/线路/控制在下可滚动

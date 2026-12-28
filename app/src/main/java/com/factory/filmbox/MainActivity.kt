@@ -51,6 +51,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -99,6 +103,9 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.net.URL
 import java.util.concurrent.Executors
 
@@ -129,6 +136,21 @@ sealed interface Screen {
     data class Search(val keyword: String) : Screen
     data class Detail(val site: Site, val vod: Vod) : Screen
     data class Play(val request: PlayRequest) : Screen
+}
+
+fun isShortDramaCat(name: String): Boolean =
+    listOf("短剧", "微短剧", "短视频剧", "竖屏剧", "小程序剧").any { it in name }
+
+@Composable
+fun posterMinDp(isTv: Boolean): androidx.compose.ui.unit.Dp {
+    val cfg = LocalConfiguration.current
+    return when {
+        isTv -> 150.dp
+        cfg.screenWidthDp >= 840 -> 140.dp
+        cfg.screenWidthDp >= 600 -> 124.dp
+        cfg.orientation == Configuration.ORIENTATION_LANDSCAPE -> 96.dp
+        else -> 108.dp
+    }
 }
 
 @Composable
@@ -322,7 +344,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
         return
     }
 
-    val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to Screen.Mine, "设置" to Screen.Settings)
+val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to Screen.Mine, "设置" to Screen.Settings)
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     Row(Modifier.fillMaxSize()) {
@@ -603,7 +625,7 @@ fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
 @Composable
 fun VodGrid(vods: List<Vod>, isTv: Boolean, onVod: (Vod) -> Unit) {
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(if (isTv) 150.dp else 108.dp),
+        columns = GridCells.Adaptive(posterMinDp(isTv)),
         modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -678,8 +700,9 @@ fun HomeScreen(
                 val (cats, list) = withContext(Dispatchers.IO) {
                     CmsApi.home(site, config?.spider.orEmpty())
                 }
-                val visibleCats = if (site.categories.isNotEmpty())
-                    cats.filter { it.name in site.categories }.ifEmpty { cats } else cats
+                val visibleCats = (if (site.categories.isNotEmpty())
+                    cats.filter { it.name in site.categories }.ifEmpty { cats } else cats)
+                    .sortedByDescending { isShortDramaCat(it.name) }
                 homeCats = visibleCats
                 var vods = list
                 if (vods.isEmpty() && visibleCats.isNotEmpty()) {
@@ -742,11 +765,19 @@ fun HomeScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = keyword, onValueChange = { keyword = it },
-                    placeholder = { Text("搜索电影 / 电视剧（跨站点）") },
-                    singleLine = true, modifier = Modifier.weight(1f)
+                    placeholder = { Text("搜索电影 / 电视剧 / 短剧（跨站点）") },
+                    singleLine = true, modifier = Modifier.weight(1f),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = {
+                        if (keyword.isNotBlank()) onSearch(keyword.trim())
+                        else notice = "先输入片名再搜索"
+                    })
                 )
                 Spacer(Modifier.width(10.dp))
-                Button(onClick = { if (keyword.isNotBlank()) onSearch(keyword.trim()) }) { Text("搜索电影") }
+                Button(onClick = {
+                    if (keyword.isNotBlank()) onSearch(keyword.trim())
+                    else notice = "先输入片名再搜索"
+                }) { Text("搜索电影") }
             }
         }
         notice?.let { item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) } }
@@ -789,6 +820,20 @@ fun HomeScreen(
                     Chip("刷新") { loadHomeContent(currentSite!!) }
                     Spacer(Modifier.width(8.dp))
                     Chip("删除本站点") { pendingSite = currentSite }
+                }
+            }
+            val shortCat = homeCats.firstOrNull { isShortDramaCat(it.name) }
+            if (shortCat != null) {
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Chip("▶ 短剧", selected = homeCat == shortCat.id) {
+                            loadHomeCategory(shortCat)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text("当前站点有短剧分类，点开选集竖屏看",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+                    }
                 }
             }
             if (homeCats.isNotEmpty()) {
@@ -834,7 +879,7 @@ fun HomeScreen(
                 else -> {
                     item {
                         LazyVerticalGrid(
-                            columns = GridCells.Adaptive(if (isTv) 150.dp else 108.dp),
+                            columns = GridCells.Adaptive(posterMinDp(isTv)),
                             modifier = Modifier.height(if (isTv) 560.dp else 520.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -1026,18 +1071,41 @@ fun SearchScreen(
     var results by remember { mutableStateOf<List<Pair<Site, Vod>>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var doneSites by remember { mutableIntStateOf(0) }
+    var failedSites by remember { mutableIntStateOf(0) }
     val hidden = config?.let { store.hiddenSiteKeys(it.url) } ?: emptySet()
-    val totalSites = config?.sites?.count { it.searchable && it.key !in hidden } ?: 0
+    val searchableSites = config?.sites?.filter { it.searchable && it.key !in hidden } ?: emptyList()
+    // 配置把 searchable 全标 0 时兜底搜全部站点，避免点了没反应
+    val sitesToSearch = searchableSites.ifEmpty {
+        config?.sites?.filter { it.key !in hidden } ?: emptyList()
+    }
+    val totalSites = sitesToSearch.size
 
     LaunchedEffect(keyword, config?.url) {
-        loading = true; results = emptyList(); doneSites = 0
-        val sites = config?.sites?.filter { it.searchable && it.key !in hidden } ?: emptyList()
-        for (site in sites) {
-            val found = withContext(Dispatchers.IO) {
-                runCatching { CmsApi.search(site, keyword, config?.spider.orEmpty()) }.getOrDefault(emptyList())
-            }
-            if (found.isNotEmpty()) results = results + found.map { site to it }
-            doneSites++
+        loading = true; results = emptyList(); doneSites = 0; failedSites = 0
+        if (sitesToSearch.isEmpty()) { loading = false; return@LaunchedEffect }
+        // 并行逐站搜索（限 8 并发），单站 8 秒超时跳过，不卡死整页
+        val sem = Semaphore(8)
+        coroutineScope {
+            sitesToSearch.map { site ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        val found = withTimeoutOrNull(8000) {
+                            runCatching {
+                                CmsApi.search(site, keyword, config?.spider.orEmpty())
+                            }.getOrElse { failedSites++; emptyList() }
+                        }
+                        if (found == null) failedSites++
+                        else if (found.isNotEmpty()) {
+                            val mapped = found.map { site to it }
+                            withContext(Dispatchers.Main) {
+                                results = (results + mapped)
+                                    .distinctBy { it.first.key + "|" + it.second.id + "|" + it.second.name }
+                            }
+                        }
+                        withContext(Dispatchers.Main) { doneSites++ }
+                    }
+                }
+            }.awaitAll()
         }
         loading = false
     }
@@ -1049,17 +1117,35 @@ fun SearchScreen(
             Spacer(Modifier.width(10.dp))
             if (loading) Text("已搜 $doneSites/$totalSites 站点…", fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
-            else Text("共 ${results.size} 条", fontSize = 13.sp,
+            else Text("共 ${results.size} 条" +
+                if (failedSites > 0) "（$failedSites 个站点超时/失败已跳过）" else "",
+                fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+        }
+        if (loading) {
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp))
+                Spacer(Modifier.width(10.dp))
+                Text("正在跨站点搜索「$keyword」，结果会陆续出现…", fontSize = 14.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { if (totalSites > 0) doneSites.toFloat() / totalSites else 0f },
+                modifier = Modifier.fillMaxWidth()
+            )
         }
         Spacer(Modifier.height(10.dp))
         if (config == null) {
-            Text("先导入配置才能搜索")
+            Text("先导入配置才能搜索：去设置导入多仓/单仓，成功后回首页搜片。")
+        } else if (totalSites == 0) {
+            Text("当前配置没有可搜索的站点。去设置换一个可用源，或恢复已删站点再搜。")
         } else if (results.isEmpty() && !loading) {
-            Text("没有搜到。换个关键词，或检查站点是否支持搜索。")
+            Text("没有搜到「$keyword」。换个关键词试试，或去设置换可用源再搜" +
+                if (failedSites > 0) "（本次 $failedSites 个站点超时/失败）" else "" + "。")
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(if (isTv) 150.dp else 108.dp),
+                columns = GridCells.Adaptive(posterMinDp(isTv)),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
@@ -1403,7 +1489,7 @@ fun MineScreen(
         } else {
             item {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(if (isTv) 150.dp else 108.dp),
+                    columns = GridCells.Adaptive(posterMinDp(isTv)),
                     modifier = Modifier.height(320.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -1492,6 +1578,7 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var speed by remember { mutableStateOf(store.defaultSpeed) }
     var buffer by remember { mutableIntStateOf(store.bufferSeconds) }
+    var softDecode by remember { mutableStateOf(store.softDecode) }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { Text("设置", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
         item {
@@ -1570,7 +1657,12 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    Chip("全选") { selectedSources = entries.map { it.url }.toSet() }
+                    Chip("全选不可用") {
+                        selectedSources = entries
+                            .filter { (sourceHealth[it.url] ?: -1L) < 0 }
+                            .map { it.url }.toSet()
+                        notice = "已勾选不可用/未检测源，可用源默认不勾，防误删"
+                    }
                     Chip("反选") {
                         selectedSources = entries.map { it.url }.toSet() - selectedSources
                     }
@@ -1645,7 +1737,12 @@ fun SettingsScreen(
                     when { ms == null -> Long.MAX_VALUE / 2; ms < 0 -> Long.MAX_VALUE; else -> ms } }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Chip("全选站点") { selectedSites = visible.map { it.key }.toSet() }
+                    Chip("全选不可用站点") {
+                        selectedSites = visible
+                            .filter { (siteHealth[it.key] ?: -1L) < 0 }
+                            .map { it.key }.toSet()
+                        notice = "已勾选不可用/未检测站点，可用站点默认不勾，防误删"
+                    }
                     Chip("反选") {
                         selectedSites = visible.map { it.key }.toSet() - selectedSites
                     }
@@ -1672,10 +1769,12 @@ fun SettingsScreen(
                             .background(MaterialTheme.colorScheme.surface).padding(10.dp)) {
                             Text(site.name, fontSize = 14.sp, fontWeight = FontWeight.Bold,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text("$status · ${SiteEngine.kindLabel(site)}", fontSize = 12.sp,
-                                color = if (ms != null && ms < 0)
-                                    MaterialTheme.colorScheme.error
-                                else MaterialTheme.colorScheme.primary)
+                            Row(verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                StatusBadge(status)
+                                Text(SiteEngine.kindLabel(site), fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                            }
                             Row {
                                 TextButton(onClick = {
                                     selectedSites = if (site.key in selectedSites)
@@ -1768,7 +1867,21 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("解码：Media3/ExoPlayer 硬解优先，HLS 自适应码率。软解/外挂播放器为后续版本路线。",
+                Text("硬件加速（硬解）：默认开，流畅省电；老盒子花屏/黑屏切软解兜底。硬解失败会自动降软解重试。", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 6.dp)) {
+                    Chip("硬件加速", selected = !softDecode) {
+                        softDecode = false; store.softDecode = false
+                    }
+                    Chip("软解兜底", selected = softDecode) {
+                        softDecode = true; store.softDecode = true
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("屏幕自适应：画面按屏幕尺寸/比例自动适配，刘海挖孔安全区避让，海报墙列数随屏宽变化。投屏在播放页点「投屏」。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                Text("解码：Media3/ExoPlayer，HLS 自适应码率。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
             }
@@ -1860,11 +1973,17 @@ fun SettingsScreen(
     }
     if (confirmBatchSources) {
         val targets = entries.filter { it.url in selectedSources }
-        ConfirmDialog("批量删除源配置？",
-            "确定删除 ${targets.size} 条源配置吗？\n" +
+        val usableTargets = targets.filter { (sourceHealth[it.url] ?: -1L) >= 0 }
+        ConfirmDialog(
+            if (usableTargets.isNotEmpty()) "⚠ 含可用源，防误删确认" else "批量删除源配置？",
+            (if (usableTargets.isNotEmpty())
+                "里面有 ${usableTargets.size} 条可用源（绿色标记）：\n" +
+                    usableTargets.joinToString("、") { "✓ " + it.name } +
+                    "\n删了就不能用了，确定还要删吗？\n" else "") +
+                "确定删除 ${targets.size} 条源配置吗？\n" +
                 targets.take(5).joinToString("、") { it.name } +
                 if (targets.size > 5) " 等 ${targets.size} 条" else "",
-            confirm = "批量删除",
+            confirm = if (usableTargets.isNotEmpty()) "仍要删除可用源" else "批量删除",
             onConfirm = {
                 val remaining = entries.filterNot { it.url in selectedSources }
                 val wasActive = store.activeConfigUrl in selectedSources
@@ -1883,11 +2002,17 @@ fun SettingsScreen(
     }
     if (confirmBatchSites && config != null) {
         val targets = config.sites.filter { it.key in selectedSites }
-        ConfirmDialog("批量删除站点？",
-            "确定删除 ${targets.size} 个站点吗？删后首页不出现，下面可恢复。\n" +
+        val usableTargets = targets.filter { (siteHealth[it.key] ?: -1L) >= 0 }
+        ConfirmDialog(
+            if (usableTargets.isNotEmpty()) "⚠ 含可用站点，防误删确认" else "批量删除站点？",
+            (if (usableTargets.isNotEmpty())
+                "里面有 ${usableTargets.size} 个可用站点（绿色标记）：\n" +
+                    usableTargets.joinToString("、") { "✓ " + it.name } +
+                    "\n确定还要删吗？\n" else "") +
+                "确定删除 ${targets.size} 个站点吗？删后首页不出现，下面可恢复。\n" +
                 targets.take(5).joinToString("、") { it.name } +
                 if (targets.size > 5) " 等 ${targets.size} 个" else "",
-            confirm = "批量删除",
+            confirm = if (usableTargets.isNotEmpty()) "仍要删除可用站点" else "批量删除",
             onConfirm = {
                 store.hideSites(config.url, targets.map { it.key to it.name })
                 hidden = store.hiddenSites()
@@ -2030,6 +2155,20 @@ fun ImportScreen(
 }
 
 @Composable
+@Composable
+fun StatusBadge(status: String?, active: Boolean = false) {
+    val (label, bg, fg) = when {
+        active -> Triple("● 当前使用", Color(0xFFF5B544), Color(0xFF1A1405))
+        status == "可用" -> Triple("✓ 可用", Color(0xFF1E9E4A), Color.White)
+        status == "不可用" -> Triple("✕ 不可用", Color(0xFF555B68), Color.White)
+        else -> Triple("未检测", Color(0xFF3A3F4A), Color(0xFFCCCCCC))
+    }
+    Box(Modifier.clip(RoundedCornerShape(6.dp)).background(bg)
+        .padding(horizontal = 8.dp, vertical = 3.dp)) {
+        Text(label, color = fg, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
 fun SourceRow(
     name: String, url: String, multi: Boolean, active: Boolean,
     onClick: () -> Unit, onDelete: (() -> Unit)?,
@@ -2041,8 +2180,12 @@ fun SourceRow(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
             .background(if (focused) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.surface)
-            .border(if (active) 2.dp else 0.dp,
-                if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
+            .border(when { active -> 2.dp; status == "可用" -> 1.dp; else -> 0.dp },
+                when {
+                    active -> MaterialTheme.colorScheme.primary
+                    status == "可用" -> Color(0xFF1E9E4A)
+                    else -> Color.Transparent
+                },
                 RoundedCornerShape(10.dp))
             .onFocusChanged { focused = it.isFocused }
             .clickable { onClick() }.padding(14.dp),
@@ -2056,13 +2199,17 @@ fun SourceRow(
             }
         }
         Column(Modifier.weight(1f)) {
-            Text(
-                (if (multi) "多仓 · " else "单源 · ") + name +
-                    if (active) "（当前）" else "" +
-                    if (status != null) " · $status" else "",
-                fontSize = 16.sp, fontWeight = FontWeight.Bold,
-                color = if (focused) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface
-            )
+            Row(verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    (if (multi) "多仓 · " else "单源 · ") + name,
+                    fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (focused) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface
+                )
+                if (active) StatusBadge(status, active = true)
+                if (status != null) StatusBadge(status)
+            }
             Text(url, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = if (focused) Color(0xFF1A1405)
                     else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f))
