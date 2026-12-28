@@ -114,6 +114,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     var durationMs by remember { mutableLongStateOf(0L) }
     var bufferedMs by remember { mutableLongStateOf(0L) }
     var scrubMs by remember { mutableStateOf<Long?>(null) }
+    var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
+    var seekJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var playing by remember { mutableStateOf(true) }
     var retriedAlt by remember { mutableStateOf(false) }
     // 手机默认竖屏播放，手动点「横屏」才横屏全屏；TV 保持横屏大屏
@@ -243,6 +245,24 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         playing = true
     }
 
+    // 遥控器连续左右：先累积目标位置显示，停按 400ms 后只 seek 一次，不卡不跳
+    fun seekBy(deltaMs: Long) {
+        if (request.isLive) return
+        val base = pendingSeekMs ?: player.currentPosition
+        val dur = player.duration.takeIf { it != C.TIME_UNSET } ?: Long.MAX_VALUE
+        val target = (base + deltaMs).coerceIn(0, dur)
+        pendingSeekMs = target
+        positionMs = target
+        showControls = true
+        seekJob?.cancel()
+        seekJob = scope.launch {
+            delay(400)
+            player.seekTo(target)
+            delay(600)
+            if (pendingSeekMs == target) pendingSeekMs = null
+        }
+    }
+
     DisposableEffect(playerGen) {
         val activity = context as? Activity
         val oldOrientation = activity?.requestedOrientation
@@ -324,7 +344,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000)
-            positionMs = player.currentPosition.coerceAtLeast(0)
+            if (scrubMs == null && pendingSeekMs == null)
+                positionMs = player.currentPosition.coerceAtLeast(0)
             durationMs = player.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
             bufferedMs = player.bufferedPosition.coerceAtLeast(0)
             if (positionMs > 0 && !request.isLive) request.onProgress(index, positionMs)
@@ -394,11 +415,11 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         } else false
                     }
                     Key.DirectionLeft -> {
-                        if (!request.isLive) { player.seekTo((player.currentPosition - 15000).coerceAtLeast(0)); true }
+                        if (!request.isLive) { seekBy(-15000); true }
                         else false
                     }
                     Key.DirectionRight -> {
-                        if (!request.isLive) { player.seekTo(player.currentPosition + 15000); true }
+                        if (!request.isLive) { seekBy(15000); true }
                         else false
                     }
                     Key.MediaPlayPause, Key.Spacebar -> {
@@ -427,6 +448,21 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             modifier = Modifier.fillMaxSize().clickable { if (!portrait) showControls = !showControls }
         )
 
+        (scrubMs ?: pendingSeekMs)?.let { preview ->
+            Box(
+                Modifier.align(Alignment.Center)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 22.dp, vertical = 14.dp)
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(fmtTime(preview) + " / " + fmtTime(durationMs),
+                        color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    Text(if (scrubMs != null) "松手跳到这里" else "快进退中…",
+                        color = Color(0xFFF5B544), fontSize = 13.sp)
+                }
+            }
+        }
         if (error != null) {
             Column(
                 Modifier.align(Alignment.Center).padding(24.dp),
@@ -464,8 +500,15 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         value = if (durationMs > 0) shownMs.toFloat() / durationMs else 0f,
                         onValueChange = { v -> scrubMs = (v * durationMs).toLong() },
                         onValueChangeFinished = {
-                            scrubMs?.let { player.seekTo(it) }
-                            scrubMs = null
+                            // 松手才 seek；先把显示位置钉在目标处，等播放器跟上再放开，不跳回
+                            scrubMs?.let { target ->
+                                positionMs = target
+                                player.seekTo(target)
+                                scope.launch {
+                                    delay(900)
+                                    if (scrubMs == target) scrubMs = null
+                                }
+                            }
                             showControls = true
                         },
                         colors = SliderDefaults.colors(
@@ -492,8 +535,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         if (player.isPlaying) player.pause() else player.play()
                     }
                     if (!request.isLive) {
-                        ControlChip("-15秒") { player.seekTo((player.currentPosition - 15000).coerceAtLeast(0)) }
-                        ControlChip("+15秒") { player.seekTo(player.currentPosition + 15000) }
+                        ControlChip("-15秒") { seekBy(-15000) }
+                        ControlChip("+15秒") { seekBy(15000) }
                     }
                     if (index > 0) ControlChip(if (request.isLive) "上一台" else "上一集") { playAt(index - 1) }
                     if (index < request.episodes.size - 1)
