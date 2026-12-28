@@ -1,0 +1,1446 @@
+package com.factory.filmbox
+
+import android.Manifest
+import android.app.Application
+import android.app.UiModeManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.URL
+import java.util.concurrent.Executors
+
+class FilmBoxApp : Application() {
+    override fun onCreate() { super.onCreate(); SiteEngine.init(this) }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val uiMode = getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
+        val isTv = uiMode.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+        setContent { FilmBoxRoot(isTv) }
+    }
+}
+
+sealed interface Screen {
+    data object Home : Screen
+    data object Live : Screen
+    data object Mine : Screen
+    data object Settings : Screen
+    data object Import : Screen
+    data object ScanQr : Screen
+    data class SiteHome(val site: Site) : Screen
+    data class Search(val keyword: String) : Screen
+    data class Detail(val site: Site, val vod: Vod) : Screen
+    data class Play(val request: PlayRequest) : Screen
+}
+
+@Composable
+fun FilmBoxRoot(isTv: Boolean) {
+    val context = LocalContext.current
+    val store = remember { Store(context) }
+    var dark by remember { mutableStateOf(store.themeDark) }
+    var bigText by remember { mutableStateOf(store.bigText) }
+    MaterialTheme(
+        colorScheme = if (dark) darkColorScheme(
+            primary = Color(0xFFF5B544), onPrimary = Color(0xFF1A1405),
+            background = Color(0xFF0E1220), surface = Color(0xFF1A2136),
+            onBackground = Color(0xFFF2F4FA), onSurface = Color(0xFFF2F4FA),
+            error = Color(0xFFFF9D94)
+        ) else lightColorScheme(
+            primary = Color(0xFFB97A0F), onPrimary = Color.White,
+            background = Color(0xFFF7F5EF), surface = Color.White,
+            onBackground = Color(0xFF1C1A14), onSurface = Color(0xFF1C1A14),
+            error = Color(0xFFB3261E)
+        )
+    ) {
+        val density = LocalDensity.current
+        CompositionLocalProvider(
+            LocalDensity provides Density(
+                density.density,
+                density.fontScale * if (bigText) 1.3f else 1f
+            )
+        ) {
+            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                AppShell(isTv, store, dark, bigText,
+                    onTheme = { dark = it; store.themeDark = it },
+                    onBigText = { bigText = it; store.bigText = it })
+            }
+        }
+    }
+}
+
+@Composable
+fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onTheme: (Boolean) -> Unit, onBigText: (Boolean) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var screen by remember { mutableStateOf<Screen>(Screen.Home) }
+    var config by remember { mutableStateOf<BoxConfig?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var warehouses by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+
+    fun loadConfig(url: String, save: Boolean = true) {
+        if (url.isBlank()) return
+        loading = true; message = null
+        scope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) { Http.get(url) }
+                val parsed = withContext(Dispatchers.Default) { ConfigParser.parse(url, raw) }
+                config = parsed
+                warehouses = emptyList()
+                if (save) {
+                    store.configUrls = (listOf(url) + store.configUrls).distinct()
+                    store.activeConfigUrl = url
+                }
+                message = "配置已导入：${parsed.sites.size} 个站点 · ${parsed.lives.size} 个直播源"
+                screen = Screen.Home
+            } catch (e: MultiWarehouseException) {
+                warehouses = e.warehouses
+                val entries = e.warehouses.map { (n, u) -> SourceEntry(n, u, true) }
+                store.sourceEntries = (entries + store.sourceEntries).distinctBy { it.url }
+                message = e.message + "（已存入源列表，多仓在前，随时切换）"
+                screen = Screen.Import
+            } catch (e: Exception) {
+                message = "导入失败：${e.message ?: e.javaClass.simpleName}。这条源可能失效了，去导入页换一条多仓试试。"
+                screen = Screen.Import
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val active = store.activeConfigUrl.ifBlank { store.configUrls.firstOrNull() ?: "" }
+        if (active.isNotBlank()) loadConfig(active, save = false)
+    }
+
+    BackHandler(enabled = screen !is Screen.Home && screen !is Screen.Play) {
+        screen = Screen.Home
+    }
+
+    val current = screen
+    if (current is Screen.Play) {
+        PlayerScreen(current.request, store, isTv) { screen = Screen.Home }
+        return
+    }
+
+    val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to Screen.Mine, "设置" to Screen.Settings)
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    Row(Modifier.fillMaxSize()) {
+        if (isTv || landscape) {
+            Column(
+                Modifier.width(if (isTv) 180.dp else 120.dp).fillMaxHeight()
+                    .background(MaterialTheme.colorScheme.surface).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("影视盒子", fontSize = if (isTv) 26.sp else 20.sp, fontWeight = FontWeight.Bold,
+                    color = Color(0xFFF5B544))
+                Text(if (isTv) "TV版 v1.1" else "v1.1", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                Spacer(Modifier.height(12.dp))
+                tabs.forEach { (label, target) ->
+                    NavItem(label, selected = screen == target, big = isTv) { screen = target }
+                }
+                Spacer(Modifier.weight(1f))
+            }
+        }
+        Column(Modifier.weight(1f).fillMaxHeight()) {
+            if (!isTv && !landscape) {
+                Row(
+                    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("影视盒子", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
+                    Spacer(Modifier.width(8.dp))
+                    Text("v1.1", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                }
+            }
+            if (loading) {
+                Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.width(20.dp).height(20.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("加载中…", fontSize = 14.sp)
+                }
+            }
+            message?.let {
+                Text(it, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.85f))
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                when (val s = screen) {
+                    Screen.Home -> HomeScreen(isTv, config,
+                        onImport = { screen = Screen.Import },
+                        onSite = { screen = Screen.SiteHome(it) },
+                        onSearch = { screen = Screen.Search(it) },
+                        onHistoryPlay = { item ->
+                            screen = Screen.Play(
+                                PlayRequest(
+                                    item.vodName, listOf(item.episodeName to item.episodeUrl), 0,
+                                    item.positionMs
+                                )
+                            )
+                        },
+                        store = store)
+                    Screen.Live -> LiveScreen(isTv, config, store) { req -> screen = Screen.Play(req) }
+                    Screen.Mine -> MineScreen(isTv, store, config,
+                        onOpen = { site, vod -> screen = Screen.Detail(site, vod) },
+                        onPlayHistory = { item ->
+                            screen = Screen.Play(
+                                PlayRequest(item.vodName, listOf(item.episodeName to item.episodeUrl), 0, item.positionMs)
+                            )
+                        })
+                    Screen.Settings -> SettingsScreen(isTv, store, dark, onTheme, bigText, onBigText,
+                        onImport = { screen = Screen.Import },
+                        onLoadConfig = { loadConfig(it) },
+                        config = config)
+                    Screen.Import -> ImportScreen(isTv, store, warehouses,
+                        onImport = { loadConfig(it) },
+                        onScan = { screen = Screen.ScanQr },
+                        onBack = { screen = Screen.Home })
+                    Screen.ScanQr -> ScanQrScreen(
+                        onResult = { loadConfig(it) },
+                        onBack = { screen = Screen.Import })
+                    is Screen.SiteHome -> SiteHomeScreen(isTv, s.site, config?.spider.orEmpty(),
+                        onVod = { screen = Screen.Detail(s.site, it) },
+                        onBack = { screen = Screen.Home })
+                    is Screen.Search -> SearchScreen(isTv, s.keyword, config,
+                        onVod = { site, vod -> screen = Screen.Detail(site, vod) },
+                        onBack = { screen = Screen.Home })
+                    is Screen.Detail -> DetailScreen(isTv, s.site, s.vod, store, config?.spider.orEmpty(),
+                        onPlay = { req -> screen = Screen.Play(req) },
+                        onBack = { screen = Screen.Home })
+                    is Screen.Play -> Unit
+                }
+            }
+            if (!isTv && !landscape) {
+                Row(
+                    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    tabs.forEach { (label, target) ->
+                        NavItem(label, selected = screen == target, big = false) { screen = target }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun NavItem(label: String, selected: Boolean, big: Boolean, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        Modifier.clip(RoundedCornerShape(10.dp))
+            .background(
+                when {
+                    focused -> Color(0xFFF5B544)
+                    selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                    else -> Color.Transparent
+                }
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = if (big) 14.dp else 10.dp)
+    ) {
+        Text(label, fontSize = if (big) 20.sp else 16.sp,
+            fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Normal,
+            color = if (focused) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+fun Chip(text: String, selected: Boolean = false, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        Modifier.clip(RoundedCornerShape(20.dp))
+            .background(
+                when {
+                    focused -> Color(0xFFF5B544)
+                    selected -> Color(0xFFF5B544).copy(alpha = 0.8f)
+                    else -> MaterialTheme.colorScheme.surface
+                }
+            )
+            .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f), RoundedCornerShape(20.dp))
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+    ) {
+        Text(text, fontSize = 14.sp, maxLines = 1,
+            color = if (focused || selected) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+fun Poster(url: String, modifier: Modifier = Modifier) {
+    var bitmap by remember(url) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(url) {
+        if (url.startsWith("http")) {
+            bitmap = withContext(Dispatchers.IO) {
+                runCatching {
+                    val conn = URL(url).openConnection().apply {
+                        connectTimeout = 8000; readTimeout = 8000
+                        setRequestProperty("User-Agent", "Mozilla/5.0")
+                    }
+                    conn.getInputStream().use { BitmapFactory.decodeStream(it) }
+                }.getOrNull()
+            }
+        }
+    }
+    Box(modifier.background(MaterialTheme.colorScheme.surface), contentAlignment = Alignment.Center) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(bmp.asImageBitmap(), contentDescription = null,
+                modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else {
+            Text("影视", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f), fontSize = 18.sp)
+        }
+    }
+}
+
+@Composable
+fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.06f else 1f, label = "posterFocus")
+    Column(
+        Modifier.scale(scale).clip(RoundedCornerShape(10.dp))
+            .border(
+                if (focused) 3.dp else 0.dp,
+                if (focused) Color(0xFFF5B544) else Color.Transparent,
+                RoundedCornerShape(10.dp)
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable { onClick() }
+            .padding(4.dp)
+    ) {
+        Box {
+            Poster(vod.pic, Modifier.fillMaxWidth().aspectRatio(0.72f).clip(RoundedCornerShape(8.dp)))
+            if (vod.remarks.isNotBlank()) {
+                Text(
+                    vod.remarks, fontSize = 11.sp, color = Color.White, maxLines = 1,
+                    modifier = Modifier.align(Alignment.BottomStart)
+                        .background(Color(0xB3000000), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+        Text(vod.name, fontSize = if (isTv) 16.sp else 14.sp, maxLines = 2,
+            overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+        val sub = listOf(vod.year, vod.area, vod.typeName).filter { it.isNotBlank() }.joinToString(" · ")
+        if (sub.isNotBlank()) Text(sub, fontSize = 11.sp, maxLines = 1,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
+    }
+}
+
+@Composable
+fun VodGrid(vods: List<Vod>, isTv: Boolean, onVod: (Vod) -> Unit) {
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(if (isTv) 150.dp else 108.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        items(vods, key = { it.id + it.name }) { vod -> VodCard(vod, isTv) { onVod(vod) } }
+    }
+}
+
+@Composable
+fun HomeScreen(
+    isTv: Boolean, config: BoxConfig?, store: Store,
+    onImport: () -> Unit, onSite: (Site) -> Unit, onSearch: (String) -> Unit,
+    onHistoryPlay: (HistoryItem) -> Unit
+) {
+    var keyword by remember { mutableStateOf("") }
+    val history = remember { store.history() }
+    val scope = rememberCoroutineScope()
+    var health by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var checking by remember { mutableStateOf(false) }
+    fun checkHealth() {
+        val sites = config?.sites?.take(40) ?: return
+        checking = true
+        scope.launch {
+            val results = coroutineScope {
+                sites.map { site ->
+                    async(Dispatchers.IO) {
+                        val start = System.currentTimeMillis()
+                        val ok = runCatching { CmsApi.home(site, config?.spider.orEmpty()) }.isSuccess
+                        site.key to if (ok) System.currentTimeMillis() - start else -1L
+                    }
+                }.awaitAll()
+            }
+            health = results.toMap()
+            checking = false
+        }
+    }
+    val sortedSites = remember(config, health) {
+        val sites = config?.sites ?: emptyList()
+        if (health.isEmpty()) sites
+        else sites.sortedBy { val ms = health[it.key]; if (ms == null || ms < 0) Long.MAX_VALUE else ms }
+    }
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = keyword, onValueChange = { keyword = it },
+                    placeholder = { Text("搜片名（跨站点）") },
+                    singleLine = true, modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(10.dp))
+                Button(onClick = { if (keyword.isNotBlank()) onSearch(keyword.trim()) }) { Text("搜索") }
+            }
+        }
+        if (config == null) {
+            item {
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surface).padding(20.dp)
+                ) {
+                    Text("还没有导入片源配置", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "影视盒子是空壳播放器，不预置任何片源。粘贴或扫码导入你自己的 TVBox/CatVod 配置地址（JSON），" +
+                            "站点、分类、搜索、直播都会自动加载。多仓配置也能导入，会让你选仓库。",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Button(onClick = onImport) { Text("导入配置") }
+                }
+            }
+        } else {
+            item {
+                Text("当前配置：${config.name} · ${config.sites.size} 站点 · ${config.lives.size} 直播源",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+            }
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("站点", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(12.dp))
+                    Chip(if (checking) "检测中…" else "站点健康检测") { if (!checking) checkHealth() }
+                    if (health.isNotEmpty()) {
+                        Spacer(Modifier.width(8.dp))
+                        Text("已按响应速度排序", fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+                    }
+                }
+            }
+            item {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(sortedSites) { site ->
+                        val ms = health[site.key]
+                        val suffix = when {
+                            ms == null -> " · ${SiteEngine.kindLabel(site)}"
+                            ms < 0 -> " · 无响应"
+                            else -> " · ${ms}ms"
+                        }
+                        Chip(site.name + suffix, onClick = { onSite(site) })
+                    }
+                }
+            }
+        }
+        if (history.isNotEmpty()) {
+            item { Text("继续观看", fontSize = 18.sp, fontWeight = FontWeight.Bold) }
+            item {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(history.take(20)) { item ->
+                        Column(Modifier.width(if (isTv) 150.dp else 110.dp)
+                            .clickable { onHistoryPlay(item) }) {
+                            Poster(item.pic, Modifier.fillMaxWidth().aspectRatio(0.72f)
+                                .clip(RoundedCornerShape(8.dp)))
+                            Text(item.vodName, fontSize = 13.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                            Text("${item.episodeName} · ${fmtTime(item.positionMs)}", fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SiteHomeScreen(isTv: Boolean, site: Site, spider: String, onVod: (Vod) -> Unit, onBack: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var categories by remember { mutableStateOf<List<Category>>(emptyList()) }
+    var vods by remember { mutableStateOf<List<Vod>>(emptyList()) }
+    var selected by remember { mutableStateOf<String?>(null) }
+    var page by remember { mutableIntStateOf(1) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun loadHome() {
+        loading = true; error = null
+        scope.launch {
+            try {
+                val (cats, list) = withContext(Dispatchers.IO) { CmsApi.home(site, spider) }
+                categories = if (site.categories.isNotEmpty())
+                    cats.filter { it.name in site.categories }.ifEmpty { cats } else cats
+                vods = list; selected = null; page = 1
+            } catch (e: Exception) {
+                error = e.message ?: "加载失败"
+            } finally { loading = false }
+        }
+    }
+
+    fun loadCategory(cat: Category) {
+        loading = true; error = null; selected = cat.id; page = 1
+        scope.launch {
+            try {
+                vods = withContext(Dispatchers.IO) { CmsApi.category(site, cat.id, 1, spider) }
+            } catch (e: Exception) { error = e.message ?: "加载失败" }
+            finally { loading = false }
+        }
+    }
+
+    LaunchedEffect(site.key) { loadHome() }
+
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← 返回") }
+            Text(site.name, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(8.dp))
+            Text(SiteEngine.kindLabel(site) + "站点", fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(10.dp))
+            Chip("刷新") { if (selected == null) loadHome() else
+                categories.firstOrNull { it.id == selected }?.let { loadCategory(it) } }
+        }
+        if (categories.isNotEmpty()) {
+            LazyRow(
+                Modifier.padding(vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item { Chip("最新", selected = selected == null) { loadHome() } }
+                items(categories) { cat ->
+                    Chip(cat.name, selected = selected == cat.id) { loadCategory(cat) }
+                }
+            }
+        }
+        when {
+            loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            error != null -> Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surface).padding(20.dp)
+            ) {
+                Text("这个站点没打开", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(6.dp))
+                Text("$error\n站点可能失效或需要换一条源，换个站点通常就能看。",
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { loadHome() }) { Text("重试") }
+                    Button(onClick = onBack) { Text("换个站点") }
+                }
+            }
+            vods.isEmpty() -> Text("这个分类暂时没有内容", Modifier.padding(16.dp))
+            else -> {
+                Box(Modifier.weight(1f)) { VodGrid(vods, isTv, onVod) }
+                if (selected != null) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Chip("上一页") {
+                            if (page > 1) {
+                                page--; loading = true
+                                scope.launch {
+                                    try {
+                                        vods = withContext(Dispatchers.IO) {
+                                            CmsApi.category(site, selected!!, page, spider)
+                                        }
+                                    } catch (e: Exception) { error = e.message }
+                                    finally { loading = false }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Text("第 $page 页")
+                        Spacer(Modifier.width(12.dp))
+                        Chip("下一页") {
+                            page++; loading = true
+                            scope.launch {
+                                try {
+                                    val next = withContext(Dispatchers.IO) {
+                                        CmsApi.category(site, selected!!, page, spider)
+                                    }
+                                    if (next.isNotEmpty()) vods = next else page--
+                                } catch (e: Exception) { error = e.message; page-- }
+                                finally { loading = false }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SearchScreen(
+    isTv: Boolean, keyword: String, config: BoxConfig?,
+    onVod: (Site, Vod) -> Unit, onBack: () -> Unit
+) {
+    var results by remember { mutableStateOf<List<Pair<Site, Vod>>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var doneSites by remember { mutableIntStateOf(0) }
+    val totalSites = config?.sites?.count { it.searchable } ?: 0
+
+    LaunchedEffect(keyword, config?.url) {
+        loading = true; results = emptyList(); doneSites = 0
+        val sites = config?.sites?.filter { it.searchable } ?: emptyList()
+        for (site in sites) {
+            val found = withContext(Dispatchers.IO) {
+                runCatching { CmsApi.search(site, keyword, config?.spider.orEmpty()) }.getOrDefault(emptyList())
+            }
+            if (found.isNotEmpty()) results = results + found.map { site to it }
+            doneSites++
+        }
+        loading = false
+    }
+
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← 返回") }
+            Text("搜索：$keyword", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(10.dp))
+            if (loading) Text("已搜 $doneSites/$totalSites 站点…", fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+            else Text("共 ${results.size} 条", fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+        }
+        Spacer(Modifier.height(10.dp))
+        if (config == null) {
+            Text("先导入配置才能搜索")
+        } else if (results.isEmpty() && !loading) {
+            Text("没有搜到。换个关键词，或检查站点是否支持搜索。")
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(if (isTv) 150.dp else 108.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(results, key = { it.first.key + it.second.id + it.second.name }) { (site, vod) ->
+                    Column {
+                        VodCard(vod, isTv) { onVod(site, vod) }
+                        Text(site.name, fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun DetailScreen(
+    isTv: Boolean, site: Site, initial: Vod, store: Store, spider: String,
+    onPlay: (PlayRequest) -> Unit, onBack: () -> Unit
+) {
+    var vod by remember { mutableStateOf(initial) }
+    var loading by remember { mutableStateOf(initial.playUrl.isBlank()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var lineIndex by remember { mutableIntStateOf(0) }
+    var favorite by remember { mutableStateOf(store.isFavorite(site.key, initial.id)) }
+    val context = LocalContext.current
+
+    LaunchedEffect(initial.id) {
+        if (initial.playUrl.isBlank()) {
+            loading = true
+            try {
+                vod = withContext(Dispatchers.IO) { CmsApi.detail(site, initial.id, spider) }
+            } catch (e: Exception) {
+                error = e.message ?: "详情加载失败"
+            } finally { loading = false }
+        }
+    }
+
+    val lines = vod.episodeLines()
+    val scope = rememberCoroutineScope()
+    var resolving by remember { mutableStateOf(false) }
+    fun playEpisode(eps: List<Pair<String, String>>, idx: Int, startMs: Long, flag: String) {
+        val ep = eps.getOrNull(idx) ?: return
+        if (ep.second.startsWith("http") && site.type != 3) {
+            onPlay(playRequest(site, vod, eps, idx, startMs, store)); return
+        }
+        resolving = true; error = null
+        scope.launch {
+            try {
+                val (url, headers) = withContext(Dispatchers.IO) {
+                    CmsApi.playUrl(site, spider, flag, ep.second)
+                }
+                val resolved = eps.mapIndexed { i, e -> if (i == idx) e.first to url else e }
+                onPlay(playRequest(site, vod, resolved, idx, startMs, store)
+                    .copy(headers = headers))
+            } catch (e: Exception) {
+                error = "播放解析失败：${e.message ?: "未知错误"}，换一集或换线路试试"
+            } finally { resolving = false }
+        }
+    }
+    val historyItem = remember(vod.id) {
+        store.history().firstOrNull { it.siteKey == site.key && it.vodId == vod.id }
+    }
+
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onBack) { Text("← 返回") }
+                Text(site.name, fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+            }
+        }
+        item {
+            Row {
+                Poster(vod.pic, Modifier.width(if (isTv) 200.dp else 130.dp).aspectRatio(0.72f)
+                    .clip(RoundedCornerShape(10.dp)))
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(vod.name, fontSize = if (isTv) 30.sp else 22.sp, fontWeight = FontWeight.Bold)
+                    val meta = listOf(vod.year, vod.area, vod.typeName, vod.remarks)
+                        .filter { it.isNotBlank() }.joinToString(" · ")
+                    if (meta.isNotBlank()) Text(meta, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+                    if (vod.director.isNotBlank()) Text("导演：${vod.director}", fontSize = 13.sp)
+                    if (vod.actor.isNotBlank()) Text("主演：${vod.actor}", fontSize = 13.sp, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Chip(if (favorite) "★ 已收藏" else "☆ 收藏", selected = favorite) {
+                            favorite = store.toggleFavorite(
+                                HistoryItem(site.key, site.name, vod.id, vod.name, vod.pic,
+                                    "", "", 0, System.currentTimeMillis())
+                            )
+                            Toast.makeText(context, if (favorite) "已收藏" else "已取消收藏",
+                                Toast.LENGTH_SHORT).show()
+                        }
+                        if (historyItem != null && lines.isNotEmpty()) {
+                            Chip("继续看 ${historyItem.episodeName} ${fmtTime(historyItem.positionMs)}") {
+                                val eps = lines[lineIndex.coerceIn(0, lines.size - 1)].second
+                                val idx = eps.indexOfFirst { it.second == historyItem.episodeUrl }
+                                    .takeIf { it >= 0 } ?: 0
+                                playEpisode(eps, idx, historyItem.positionMs, lines[lineIndex.coerceIn(0, lines.size - 1)].first)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (vod.content.isNotBlank()) {
+            item {
+                Text(vod.content, fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.8f))
+            }
+        }
+        if (resolving) item { Text("正在解析播放地址…", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) }
+        when {
+            loading -> item { CircularProgressIndicator() }
+            error != null -> item { Text("$error", color = MaterialTheme.colorScheme.error) }
+            lines.isEmpty() -> item { Text("这个站点没有返回可播放地址，换个站点或换条源试试。") }
+            else -> {
+                if (lines.size > 1) {
+                    item {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(lines.indices.toList()) { i ->
+                                Chip(lines[i].first, selected = lineIndex == i) { lineIndex = i }
+                            }
+                        }
+                    }
+                }
+                item { Text("选集（${lines[lineIndex].second.size}）", fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold) }
+                item {
+                    val eps = lines[lineIndex].second
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(if (isTv) 130.dp else 96.dp),
+                        modifier = Modifier.height(((eps.size / 4 + 1) * 56).coerceAtMost(420).dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(eps.indices.toList()) { i ->
+                            Chip(eps[i].first) {
+                                playEpisode(eps, i, 0, lines[lineIndex].first)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fun playRequest(
+    site: Site, vod: Vod, episodes: List<Pair<String, String>>,
+    index: Int, startMs: Long, store: Store
+): PlayRequest = PlayRequest(
+    title = vod.name,
+    episodes = episodes,
+    index = index,
+    startPositionMs = startMs,
+    isLive = false,
+    onProgress = { epIndex, pos ->
+        val ep = episodes.getOrNull(epIndex)
+        if (ep != null && pos > 0) {
+            store.saveHistory(
+                HistoryItem(site.key, site.name, vod.id, vod.name, vod.pic,
+                    ep.first, ep.second, pos, System.currentTimeMillis())
+            )
+        }
+    }
+)
+
+@Composable
+fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store, onPlay: (PlayRequest) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var sourceName by remember { mutableStateOf("") }
+    var manualUrl by remember { mutableStateOf("") }
+    var group by remember { mutableStateOf<String?>(null) }
+    var programmes by remember { mutableStateOf<List<Programme>>(emptyList()) }
+
+    fun loadEpg(epgUrl: String) {
+        if (epgUrl.isBlank() || epgUrl.contains("{name}")) { programmes = emptyList(); return }
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA)
+            .format(java.util.Date())
+        val url = epgUrl.replace("{date}", today)
+        scope.launch {
+            programmes = withContext(Dispatchers.IO) {
+                runCatching { EpgParser.parse(Http.get(url)) }.getOrDefault(emptyList())
+            }
+        }
+    }
+
+    fun loadLive(name: String, url: String, epg: String = "") {
+        loading = true; error = null; sourceName = name
+        scope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) { Http.get(url) }
+                channels = withContext(Dispatchers.Default) { LiveParser.parse(raw) }
+                group = null
+                if (channels.isEmpty()) error = "没解析到频道，确认是 M3U/TXT 直播源地址"
+                else {
+                    store.liveUrls = (listOf(url) + store.liveUrls).distinct()
+                    loadEpg(epg)
+                }
+            } catch (e: Exception) {
+                error = "直播源加载失败：${e.message ?: ""}"
+            } finally { loading = false }
+        }
+    }
+
+    LaunchedEffect(config?.url) {
+        val first = config?.lives?.firstOrNull()
+        if (first != null && channels.isEmpty()) loadLive(first.name, first.url, first.epg)
+        else if (channels.isEmpty()) store.liveUrls.firstOrNull()?.let { loadLive("我的直播源", it) }
+    }
+
+    val groups = channels.map { it.group }.distinct()
+    val shown = if (group == null) channels else channels.filter { it.group == group }
+
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Text("电视直播", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        if (config != null && config.lives.isNotEmpty()) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(config.lives) { live ->
+                    Chip(live.name, selected = sourceName == live.name) { loadLive(live.name, live.url, live.epg) }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = manualUrl, onValueChange = { manualUrl = it },
+                placeholder = { Text("粘贴 M3U/TXT 直播源地址") },
+                singleLine = true, modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(10.dp))
+            Button(onClick = {
+                if (manualUrl.isNotBlank()) loadLive("手动直播源", manualUrl.trim())
+            }) { Text("加载") }
+        }
+        if (loading) {
+            Spacer(Modifier.height(12.dp)); CircularProgressIndicator()
+        }
+        error?.let {
+            Spacer(Modifier.height(8.dp))
+            Text(it, color = MaterialTheme.colorScheme.error, fontSize = 14.sp)
+        }
+        if (channels.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Text("$sourceName · ${channels.size} 个频道" +
+                if (isTv) " · 播放时遥控器上下换台" else "",
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+            LazyRow(
+                Modifier.padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item { Chip("全部", selected = group == null) { group = null } }
+                items(groups) { g -> Chip(g, selected = group == g) { group = g } }
+            }
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(if (isTv) 200.dp else 150.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(shown, key = { it.group + it.name + it.url }) { ch ->
+                    var focused by remember { mutableStateOf(false) }
+                    Column(
+                        Modifier.clip(RoundedCornerShape(10.dp))
+                            .background(if (focused) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.surface)
+                            .onFocusChanged { focused = it.isFocused }
+                            .focusable()
+                            .clickable {
+                                val eps = shown.map { it.name to it.url }
+                                onPlay(PlayRequest(
+                                    title = sourceName.ifBlank { "直播" },
+                                    episodes = eps,
+                                    index = shown.indexOf(ch).coerceAtLeast(0),
+                                    isLive = true
+                                ))
+                            }
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        Text(ch.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                            color = if (focused) Color(0xFF1A1405)
+                                else MaterialTheme.colorScheme.onSurface)
+                        val epgText = EpgParser.nowNext(programmes, ch.name)
+                        if (epgText.isNotBlank()) Text(epgText, fontSize = 11.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = if (focused) Color(0xFF1A1405)
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    }
+                }
+            }
+            Text(if (programmes.isNotEmpty()) "节目单已加载，频道下方显示正在播/下一节目"
+                else "节目单：配置带 epg 地址时自动显示正在播节目",
+                fontSize = 11.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.5f))
+        } else if (!loading) {
+            Spacer(Modifier.height(12.dp))
+            Text("导入带直播的配置，或在上面粘贴 M3U/TXT 直播源地址。影视盒子不预置直播源。",
+                fontSize = 14.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
+        }
+    }
+}
+
+@Composable
+fun MineScreen(
+    isTv: Boolean, store: Store, config: BoxConfig?,
+    onOpen: (Site, Vod) -> Unit, onPlayHistory: (HistoryItem) -> Unit
+) {
+    var favorites by remember { mutableStateOf(store.favorites()) }
+    var history by remember { mutableStateOf(store.history()) }
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item { Text("我的收藏（${favorites.size}）", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+        if (favorites.isEmpty()) {
+            item { Text("还没有收藏。详情页点「收藏」就会出现在这里。", fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f)) }
+        } else {
+            item {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(if (isTv) 150.dp else 108.dp),
+                    modifier = Modifier.height(320.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    items(favorites, key = { it.siteKey + it.vodId }) { item ->
+                        Column {
+                            VodCard(
+                                Vod(item.vodId, item.vodName, item.pic), isTv
+                            ) {
+                                val site = config?.sites?.firstOrNull { it.key == item.siteKey }
+                                if (site != null) onOpen(site, Vod(item.vodId, item.vodName, item.pic))
+                            }
+                            TextButton(onClick = {
+                                store.removeFavorite(item.siteKey, item.vodId)
+                                favorites = store.favorites()
+                            }) { Text("移除", fontSize = 12.sp) }
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("播放历史（${history.size}）", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(12.dp))
+                if (history.isNotEmpty()) Chip("清空历史") {
+                    store.clearHistory(); history = emptyList()
+                }
+            }
+        }
+        if (history.isEmpty()) {
+            item { Text("还没有播放记录。", fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f)) }
+        } else {
+            items(history, key = { it.siteKey + it.vodId }) { item ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .clickable { onPlayHistory(item) }.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Poster(item.pic, Modifier.width(54.dp).aspectRatio(0.72f)
+                        .clip(RoundedCornerShape(6.dp)))
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(item.vodName, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${item.siteName} · ${item.episodeName} · 看到 ${fmtTime(item.positionMs)}",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    }
+                    Text("▶ 继续", color = MaterialTheme.colorScheme.primary, fontSize = 14.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingsScreen(
+    isTv: Boolean, store: Store, dark: Boolean, onTheme: (Boolean) -> Unit,
+    bigText: Boolean, onBigText: (Boolean) -> Unit,
+    onImport: () -> Unit, onLoadConfig: (String) -> Unit, config: BoxConfig?
+) {
+    var speed by remember { mutableStateOf(store.defaultSpeed) }
+    var buffer by remember { mutableIntStateOf(store.bufferSeconds) }
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item { Text("设置", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                Text("配置管理", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    if (config != null) "当前：${config.name}\n${config.url}"
+                    else "未导入配置",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = onImport) { Text("导入/切换配置") }
+                if (store.configUrls.size > 1) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("已保存的配置（点选切换）：", fontSize = 13.sp)
+                    store.configUrls.forEach { url ->
+                        TextButton(onClick = { onLoadConfig(url) }) {
+                            Text(url, fontSize = 12.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                Text("播放器", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                Text("默认倍速", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 6.dp)) {
+                    listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
+                        Chip("${s}x", selected = speed == s) {
+                            speed = s; store.defaultSpeed = s
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("缓冲时长（秒，越大越抗卡、起播越慢）", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 6.dp)) {
+                    listOf(15, 30, 60, 120).forEach { b ->
+                        Chip("${b}秒", selected = buffer == b) {
+                            buffer = b; store.bufferSeconds = b
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("解码：Media3/ExoPlayer 硬解优先，HLS 自适应码率。软解/外挂播放器为后续版本路线。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+            }
+        }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                Text("外观", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip("深色（影院）", selected = dark) { onTheme(true) }
+                    Chip("浅色", selected = !dark) { onTheme(false) }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("长辈大字模式（大字体大按钮，方便长辈）", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 6.dp)) {
+                    Chip("大字开", selected = bigText) { onBigText(true) }
+                    Chip("大字关", selected = !bigText) { onBigText(false) }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    if (isTv) "当前为 TV 模式：侧边导航 + 遥控器焦点框，方向键移动、确定键打开、返回键后退。"
+                    else "当前为手机模式：竖屏底部导航、横屏侧边导航，播放自动横屏。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                )
+            }
+        }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                Text("规划中（未实现，不冒充）", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                listOf(
+                    "弹幕开关与弹幕源",
+                    "网盘播放（阿里/夸克等）与解析接口",
+                    "DLNA 投屏到电视",
+                    "手机扫码推送配置到 TV（当前手机可扫码导入、TV 可粘贴导入）"
+                ).forEach {
+                    Text("· $it —— 规划中", fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+                }
+            }
+        }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                Text("安全说明", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                Text("导入配置后，配置里的 JS/爬虫站点会运行第三方代码，这是这类配置的工作方式。" +
+                    "只导入你信任的源；影视盒子不预置任何片源，配置只保存在本机。",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
+            }
+        }
+        item {
+            Text("影视盒子 v1.1 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
+        }
+    }
+}
+
+@Composable
+fun ImportScreen(
+    isTv: Boolean, store: Store, warehouses: List<Pair<String, String>>,
+    onImport: (String) -> Unit, onScan: () -> Unit, onBack: () -> Unit
+) {
+    var url by remember { mutableStateOf("") }
+    var entries by remember { mutableStateOf(store.sourceEntries) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val fileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val text = runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
+            }.getOrNull().orEmpty()
+            val parsed = SourceListParser.parse(text)
+            if (parsed.isNotEmpty()) {
+                entries = (parsed + entries).distinctBy { it.url }
+                    .sortedWith(compareByDescending<SourceEntry> { it.multi })
+                store.sourceEntries = entries
+                notice = "已导入 ${parsed.size} 条源（多仓在前），点一条切换"
+            } else notice = "文件里没找到源地址，确认是名称+地址的清单"
+        }
+    }
+    fun importPasted() {
+        val text = url.trim()
+        if (text.isBlank()) return
+        val parsed = SourceListParser.parse(text)
+        val single = text.lines().count { it.isNotBlank() } == 1 &&
+            text.startsWith("http") && !text.contains(" ")
+        if (single) { onImport(text); return }
+        if (parsed.isEmpty()) { notice = "没识别到源地址，粘贴单条配置地址或整份源清单"; return }
+        entries = (parsed + entries).distinctBy { it.url }
+            .sortedWith(compareByDescending<SourceEntry> { it.multi })
+        store.sourceEntries = entries
+        url = ""
+        notice = "已导入 ${parsed.size} 条源（多仓在前），点一条切换，失效就换下一条"
+    }
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onBack) { Text("← 返回") }
+                Text("导入配置", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        item {
+            Text(
+                "粘贴单条配置地址直接导入；也可以整份粘贴源清单（名称+地址，一行一条），" +
+                    "批量存成源列表，多仓排最前，自由切换、记住上次用的。源只保存在本机。",
+                fontSize = 14.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f)
+            )
+        }
+        item {
+            OutlinedTextField(
+                value = url, onValueChange = { url = it },
+                placeholder = { Text("配置地址，或整份源清单") },
+                modifier = Modifier.fillMaxWidth(), minLines = 3
+            )
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = { importPasted() }) { Text("导入") }
+                if (!isTv) Button(onClick = onScan) { Text("扫码导入") }
+                Button(onClick = { fileLauncher.launch(arrayOf("text/*", "*/*")) }) {
+                    Text("选清单文件")
+                }
+            }
+        }
+        notice?.let { item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) } }
+        if (warehouses.isNotEmpty()) {
+            item { Text("这是多仓配置，选一个仓库导入：", fontWeight = FontWeight.Bold) }
+            items(warehouses) { (name, u) ->
+                SourceRow(name, u, multi = true, active = store.activeConfigUrl == u,
+                    onClick = { onImport(u) }, onDelete = null)
+            }
+        }
+        if (entries.isNotEmpty()) {
+            item {
+                Text("我的源列表（${entries.size} 条 · 多仓优先 · 点选自由切换）",
+                    fontWeight = FontWeight.Bold)
+            }
+            items(entries, key = { it.url }) { entry ->
+                SourceRow(entry.name, entry.url, entry.multi,
+                    active = store.activeConfigUrl == entry.url,
+                    onClick = { onImport(entry.url) },
+                    onDelete = {
+                        entries = entries.filterNot { it.url == entry.url }
+                        store.sourceEntries = entries
+                    })
+            }
+        }
+        if (store.configUrls.isNotEmpty()) {
+            item { Text("历史配置", fontWeight = FontWeight.Bold) }
+            items(store.configUrls) { saved ->
+                TextButton(onClick = { onImport(saved) }) {
+                    Text(saved, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SourceRow(
+    name: String, url: String, multi: Boolean, active: Boolean,
+    onClick: () -> Unit, onDelete: (() -> Unit)?
+) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            .background(if (focused) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.surface)
+            .border(if (active) 2.dp else 0.dp,
+                if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
+                RoundedCornerShape(10.dp))
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable { onClick() }.padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                (if (multi) "多仓 · " else "单源 · ") + name +
+                    if (active) "（当前）" else "",
+                fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                color = if (focused) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface
+            )
+            Text(url, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = if (focused) Color(0xFF1A1405)
+                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f))
+        }
+        if (onDelete != null) {
+            TextButton(onClick = onDelete) {
+                Text("删除", fontSize = 12.sp,
+                    color = if (focused) Color(0xFF1A1405)
+                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+            }
+        }
+    }
+}
+
+@Composable
+fun ScanQrScreen(onResult: (String) -> Unit, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasPermission = granted }
+    LaunchedEffect(Unit) { if (!hasPermission) launcher.launch(Manifest.permission.CAMERA) }
+
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← 返回") }
+            Text("扫码导入配置", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        Text("把配置地址的二维码放进画面，识别后自动导入。", fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
+        Spacer(Modifier.height(12.dp))
+        if (!hasPermission) {
+            Text("需要相机权限才能扫码。也可以返回粘贴地址导入。")
+            Spacer(Modifier.height(10.dp))
+            Button(onClick = { launcher.launch(Manifest.permission.CAMERA) }) { Text("授权相机") }
+        } else {
+            var done by remember { mutableStateOf(false) }
+            AndroidView(
+                factory = { ctx ->
+                    val previewView = PreviewView(ctx)
+                    val providerFuture = ProcessCameraProvider.getInstance(ctx)
+                    providerFuture.addListener({
+                        val provider = providerFuture.get()
+                        val preview = Preview.Builder().build().also {
+                            it.setSurfaceProvider(previewView.surfaceProvider)
+                        }
+                        val scanner = BarcodeScanning.getClient()
+                        val analysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+                        analysis.setAnalyzer(Executors.newSingleThreadExecutor()) { proxy ->
+                            val mediaImage = proxy.image
+                            if (mediaImage != null && !done) {
+                                val image = InputImage.fromMediaImage(
+                                    mediaImage, proxy.imageInfo.rotationDegrees
+                                )
+                                scanner.process(image)
+                                    .addOnSuccessListener { barcodes ->
+                                        val value = barcodes.firstOrNull {
+                                            it.format == Barcode.FORMAT_QR_CODE
+                                        }?.rawValue?.trim()
+                                        if (!value.isNullOrBlank() && !done) {
+                                            done = true
+                                            onResult(value)
+                                        }
+                                    }
+                                    .addOnCompleteListener { proxy.close() }
+                            } else {
+                                proxy.close()
+                            }
+                        }
+                        runCatching {
+                            provider.unbindAll()
+                            provider.bindToLifecycle(
+                                lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview, analysis
+                            )
+                        }
+                    }, ContextCompat.getMainExecutor(ctx))
+                    previewView
+                },
+                modifier = Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(14.dp))
+            )
+        }
+    }
+}
