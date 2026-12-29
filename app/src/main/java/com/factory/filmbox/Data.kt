@@ -989,6 +989,14 @@ class Store(context: Context) {
         get() = prefs.getString("update_check_msg", "") ?: ""
         set(v) = prefs.edit().putString("update_check_msg", v).apply()
 
+    var dismissedUpdateVer: String
+        get() = prefs.getString("dismissed_update_ver", "") ?: ""
+        set(v) = prefs.edit().putString("dismissed_update_ver", v).apply()
+
+    var dismissedUpdateUntil: Long
+        get() = prefs.getLong("dismissed_update_until", 0L)
+        set(v) = prefs.edit().putLong("dismissed_update_until", v).apply()
+
     var autoNext: Boolean
         get() = prefs.getBoolean("auto_next", true)
         set(v) = prefs.edit().putBoolean("auto_next", v).apply()

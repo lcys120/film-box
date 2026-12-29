@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -222,27 +223,45 @@ fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var progress by remember { mutableStateOf<Int?>(null) }
+    var speedKBps by remember { mutableStateOf(0L) }
+    var channel by remember { mutableStateOf("") }
     var msg by remember { mutableStateOf<String?>(null) }
     var downloaded by remember { mutableStateOf<java.io.File?>(null) }
+    var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var cancelled by remember { mutableStateOf(false) }
+    val laterFocus = remember { FocusRequester() }
     fun startDownload() {
         if (progress != null || downloaded != null) return
+        cancelled = false
         progress = 0; msg = null
-        scope.launch {
+        job = scope.launch {
             try {
                 downloaded = withContext(Dispatchers.IO) {
-                    AppUpdate.download(context, info) { p -> progress = p }
+                    AppUpdate.download(context, info, isCancelled = { cancelled }) { pct, speed, ch ->
+                        progress = pct; speedKBps = speed; channel = ch
+                    }
                 }
                 progress = null
                 msg = "新版已自动下载好，点「立即安装」升级（系统会让你确认）。"
             } catch (e: Exception) {
                 progress = null
-                msg = "自动下载失败：${e.message ?: "网络问题"}。可点重试，不影响继续看。"
+                if (!cancelled)
+                    msg = "自动下载失败：${e.message ?: "网络问题"}。可点重试，不影响继续看。"
             }
         }
     }
-    LaunchedEffect(info.version) { if (autoDownload) startDownload() }
+    fun later() {
+        cancelled = true
+        job?.cancel()
+        android.widget.Toast.makeText(context, "已延后，明天再提醒更新", android.widget.Toast.LENGTH_SHORT).show()
+        onDismiss()
+    }
+    LaunchedEffect(info.version) {
+        if (autoDownload) startDownload()
+        runCatching { laterFocus.requestFocus() }
+    }
     AlertDialog(
-        onDismissRequest = { if (progress == null) onDismiss() },
+        onDismissRequest = { later() },
         title = { Text("发现新版 v${info.version}") },
         text = {
             Column {
@@ -250,22 +269,33 @@ fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () 
                 progress?.let {
                     Spacer(Modifier.height(12.dp))
                     LinearProgressIndicator(progress = { it / 100f }, Modifier.fillMaxWidth())
-                    Text("下载中 $it%", fontSize = 12.sp)
+                    Text("下载中 $it%" +
+                        (if (speedKBps > 0) " · ${speedKBps} KB/s" else "") +
+                        (if (channel.isNotBlank()) " · $channel" else ""),
+                        fontSize = 12.sp)
                 }
                 msg?.let { Spacer(Modifier.height(8.dp)); Text(it, fontSize = 13.sp) }
             }
         },
         confirmButton = {
-            TextButton(enabled = progress == null, onClick = {
-                val file = downloaded
-                if (file != null) {
-                    val hint = AppUpdate.install(context, file)
-                    if (hint != null) msg = hint else onDismiss()
-                } else startDownload()
-            }) { Text(if (downloaded != null) "立即安装" else "下载并安装") }
+            TextButton(
+                enabled = progress == null,
+                modifier = Modifier.heightIn(min = 48.dp),
+                onClick = {
+                    val file = downloaded
+                    if (file != null) {
+                        val hint = AppUpdate.install(context, file)
+                        if (hint != null) msg = hint else onDismiss()
+                    } else startDownload()
+                }
+            ) { Text(if (downloaded != null) "立即安装" else "下载并安装") }
         },
         dismissButton = {
-            TextButton(enabled = progress == null, onClick = onDismiss) { Text("以后再说") }
+            // 下载中也能点：旧版这里被禁用，点了没反应
+            TextButton(
+                modifier = Modifier.heightIn(min = 48.dp).focusRequester(laterFocus),
+                onClick = { later() }
+            ) { Text("以后再说") }
         }
     )
 }
@@ -299,7 +329,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
     var message by remember { mutableStateOf<String?>(null) }
     var warehouses by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
-    var dismissedUpdateVer by remember { mutableStateOf("") }
+    var dismissedUpdateVer by remember { mutableStateOf(store.dismissedUpdateVer) }
     // 启动后延迟检查不阻塞首页；失败自动重试（国内网络常抽风），结果记下来设置页可见；
     // 发现新版立即弹窗（播放中先攒着，退出播放再弹，不打断看片）
     LaunchedEffect(Unit) {
@@ -307,12 +337,12 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
             delay(2500)
             for (attempt in 0..2) {
                 try {
-                    val info = withContext(Dispatchers.IO) { AppUpdate.check() }
+                    val info = withContext(Dispatchers.IO) { AppUpdate.check(appContext) }
                     store.lastUpdateCheckAt = System.currentTimeMillis()
                     store.lastUpdateCheckMsg = if (info == null)
-                        "已是最新版 v${AppUpdate.CURRENT}"
+                        "已是最新版 v${AppUpdate.currentVersion(appContext)}"
                     else "发现新版 v${info.version}"
-                    if (info != null && info.version != dismissedUpdateVer) updateInfo = info
+                    if (info != null && !(info.version == store.dismissedUpdateVer && System.currentTimeMillis() < store.dismissedUpdateUntil)) updateInfo = info
                     break
                 } catch (e: Exception) {
                     store.lastUpdateCheckAt = System.currentTimeMillis()
@@ -490,7 +520,10 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
 
     if (screen !is Screen.Play) updateInfo?.let { info ->
         UpdateDialog(info, autoDownload = true) {
-            dismissedUpdateVer = info.version; updateInfo = null
+            dismissedUpdateVer = info.version
+            store.dismissedUpdateVer = info.version
+            store.dismissedUpdateUntil = System.currentTimeMillis() + 24 * 3600 * 1000L
+            updateInfo = null
         }
     }
     var beforePlay by remember { mutableStateOf<Screen>(Screen.Home) }
@@ -513,7 +546,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
             ) {
                 Text("影视盒子", fontSize = if (isTv) 26.sp else 20.sp, fontWeight = FontWeight.Bold,
                     color = Color(0xFFF5B544))
-                Text(if (isTv) "TV版 v1.8" else "v1.8", fontSize = 12.sp,
+                Text((if (isTv) "TV版 v" else "v") + AppUpdate.currentVersion(LocalContext.current), fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 Spacer(Modifier.height(12.dp))
                 val navFocus = remember { tabs.map { FocusRequester() } }
@@ -542,7 +575,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                 ) {
                     Text("影视盒子", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
                     Spacer(Modifier.width(8.dp))
-                    Text("v1.8", fontSize = 12.sp,
+                    Text("v" + AppUpdate.currentVersion(LocalContext.current), fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
@@ -2382,6 +2415,7 @@ fun SettingsScreen(
     onClearConfig: () -> Unit, onPushReceive: () -> Unit,
     onLiveManage: () -> Unit, config: BoxConfig?
 ) {
+    val appContext = LocalContext.current
     var entries by remember { mutableStateOf(store.sourceEntries) }
     // 已删站点只保留成功过可恢复的，不成功的自动清理不占屏
     var hidden by remember {
@@ -2869,7 +2903,7 @@ fun SettingsScreen(
                 .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
                 Text("应用更新", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(6.dp))
-                Text("当前版本 v${AppUpdate.CURRENT}。新版在 GitHub Releases 发布，点检查更新有新版会弹窗下载安装。",
+                Text("当前版本 v${AppUpdate.currentVersion(appContext)}。新版在 GitHub Releases 发布，点检查更新有新版会弹窗下载安装。",
                     fontSize = 13.sp)
                 Spacer(Modifier.height(10.dp))
                 var checkingUpdate by remember { mutableStateOf(false) }
@@ -2883,10 +2917,10 @@ fun SettingsScreen(
                             checkingUpdate = true; updateMsg = null
                             updScope.launch {
                                 try {
-                                    val info = withContext(Dispatchers.IO) { AppUpdate.check() }
+                                    val info = withContext(Dispatchers.IO) { AppUpdate.check(appContext) }
                                     store.lastUpdateCheckAt = System.currentTimeMillis()
                                     if (info == null) {
-                                        updateMsg = "已是最新版 v${AppUpdate.CURRENT}"
+                                        updateMsg = "已是最新版 v${AppUpdate.currentVersion(appContext)}"
                                         store.lastUpdateCheckMsg = updateMsg!!
                                     } else {
                                         store.lastUpdateCheckMsg = "发现新版 v${info.version}"
@@ -2943,7 +2977,7 @@ fun SettingsScreen(
             }
         }
         item {
-            Text("影视盒子 v1.8 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
+            Text("影视盒子 v" + AppUpdate.currentVersion(LocalContext.current) + " · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
         }

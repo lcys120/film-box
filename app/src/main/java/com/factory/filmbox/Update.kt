@@ -15,11 +15,16 @@ data class UpdateInfo(val version: String, val notes: String, val apkUrl: String
 
 /** 应用内更新：查 GitHub Releases 最新版，下载 APK 调起系统安装 */
 object AppUpdate {
-    const val CURRENT = "1.8"
+    /** 真实版本号读系统 versionName，绝不写死（旧版写死 1.8 导致装了新版仍显示旧版、反复弹窗） */
+    @Volatile private var cachedCurrent: String? = null
+    fun currentVersion(context: Context): String =
+        cachedCurrent ?: runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() }?.also { cachedCurrent = it } ?: "0"
     private const val API = "https://api.github.com/repos/lcys120/film-box/releases/latest"
     private const val LATEST_PAGE = "https://github.com/lcys120/film-box/releases/latest"
 
-    fun isNewer(remote: String, current: String = CURRENT): Boolean {
+    fun isNewer(remote: String, current: String): Boolean {
         fun parts(v: String) = v.trim().removePrefix("v").split(".")
             .map { it.filter { c -> c.isDigit() }.toIntOrNull() ?: 0 }
         val r = parts(remote); val c = parts(current)
@@ -39,7 +44,7 @@ object AppUpdate {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 8000; conn.readTimeout = 12000
         conn.instanceFollowRedirects = follow
-        conn.setRequestProperty("User-Agent", "FilmBox/$CURRENT")
+        conn.setRequestProperty("User-Agent", "FilmBox")
         return conn
     }
 
@@ -48,7 +53,8 @@ object AppUpdate {
      * 主通道 GitHub API；国内 API 常不通，备用通道走 releases/latest 重定向拿 tag，
      * APK 地址按固定规则拼（GitHub 附件名中文会被清洗为 vX.Y.apk）。
      */
-    fun check(): UpdateInfo? {
+    fun check(context: Context): UpdateInfo? {
+        val current = currentVersion(context)
         var apiError: Exception? = null
         try {
             val conn = open(API)
@@ -58,7 +64,7 @@ object AppUpdate {
             val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
             val tag = json.optString("tag_name").trim()
             if (tag.isBlank()) throw Exception("没拿到最新版本号")
-            if (!isNewer(tag)) return null
+            if (!isNewer(tag, current)) return null
             val assets = json.optJSONArray("assets")
             var apkUrl = ""; var apkName = "影视盒子$tag.apk"
             if (assets != null) for (i in 0 until assets.length()) {
@@ -82,7 +88,7 @@ object AppUpdate {
             val tag = tagFromLocation(conn.getHeaderField("Location"))
                 ?: throw Exception("备用通道没拿到版本号（${conn.responseCode}）")
             conn.disconnect()
-            if (!isNewer(tag)) return null
+            if (!isNewer(tag, current)) return null
             val ver = tag.removePrefix("v")
             return UpdateInfo(
                 ver,
@@ -96,38 +102,131 @@ object AppUpdate {
         }
     }
 
-    fun download(context: Context, info: UpdateInfo, onProgress: (Int) -> Unit): File {
-        val dir = File(context.cacheDir, "update").apply { mkdirs() }
-        val file = File(dir, "filmbox-${info.version}.apk")
-        var current = info.apkUrl
+    /** 下载通道：直链 + GitHub 镜像，测速选快、失败换通道、断点续传 */
+    private fun channels(url: String): List<Pair<String, String>> {
+        val list = mutableListOf("直链" to url)
+        if (url.contains("github.com")) {
+            list += "镜像1" to "https://gh-proxy.com/$url"
+            list += "镜像2" to "https://ghfast.top/$url"
+            list += "镜像3" to "https://mirror.ghproxy.com/$url"
+        }
+        return list
+    }
+
+    private fun probe(url: String): Long {
+        val t0 = System.currentTimeMillis()
+        var current = url
         repeat(6) {
             val conn = URL(current).openConnection() as HttpURLConnection
-            conn.connectTimeout = 15000; conn.readTimeout = 60000
+            conn.connectTimeout = 4000; conn.readTimeout = 6000
             conn.instanceFollowRedirects = false
-            conn.setRequestProperty("User-Agent", "FilmBox/$CURRENT")
+            conn.setRequestProperty("User-Agent", "FilmBox")
+            conn.setRequestProperty("Range", "bytes=0-8191")
+            val code = conn.responseCode
+            if (code in 301..308) {
+                val loc = conn.getHeaderField("Location") ?: return Long.MAX_VALUE
+                conn.disconnect(); current = URL(URL(current), loc).toString(); return@repeat
+            }
+            if (code !in 200..299) { conn.disconnect(); return Long.MAX_VALUE }
+            conn.inputStream.use { it.read(ByteArray(8192)) }
+            conn.disconnect()
+            return System.currentTimeMillis() - t0
+        }
+        return Long.MAX_VALUE
+    }
+
+    fun download(
+        context: Context, info: UpdateInfo,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (percent: Int, speedKBps: Long, channel: String) -> Unit
+    ): File {
+        val dir = File(context.cacheDir, "update").apply { mkdirs() }
+        val file = File(dir, "filmbox-${info.version}.apk")
+        val part = File(dir, "filmbox-${info.version}.part")
+        // 已下好且版本校验通过直接用
+        if (file.length() > 1_000_000 && verifyApk(context, file, info.version)) return file
+        val ranked = channels(info.apkUrl)
+            .map { it to probe(it.second) }
+            .sortedBy { it.second }
+        var lastError: Exception? = null
+        for ((channel, _) in ranked) {
+            if (isCancelled()) throw Exception("已取消下载")
+            try {
+                downloadFrom(channel.second, part, isCancelled) { pct, speed ->
+                    onProgress(pct, speed, channel.first)
+                }
+                if (part.length() < 1_000_000) throw Exception("下载文件不完整")
+                if (!verifyApk(context, part, info.version)) {
+                    part.delete()
+                    throw Exception("下载的不是 v${info.version}，换通道重下")
+                }
+                if (file.exists()) file.delete()
+                if (!part.renameTo(file)) { part.copyTo(file, overwrite = true); part.delete() }
+                onProgress(100, 0, channel.first)
+                return file
+            } catch (e: Exception) {
+                if (isCancelled()) throw e
+                lastError = e
+            }
+        }
+        throw Exception("下载失败：${lastError?.message ?: "网络问题"}，稍后重试")
+    }
+
+    private fun downloadFrom(
+        startUrl: String, part: File, isCancelled: () -> Boolean,
+        onProgress: (Int, Long) -> Unit
+    ) {
+        var current = startUrl
+        repeat(6) {
+            val conn = URL(current).openConnection() as HttpURLConnection
+            conn.connectTimeout = 10000; conn.readTimeout = 30000
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", "FilmBox")
+            val existing = if (part.exists()) part.length() else 0L
+            if (existing > 0) conn.setRequestProperty("Range", "bytes=$existing-")
             val code = conn.responseCode
             if (code in 301..308) {
                 val loc = conn.getHeaderField("Location") ?: throw Exception("下载跳转失败")
                 conn.disconnect(); current = URL(URL(current), loc).toString(); return@repeat
             }
-            if (code !in 200..299) throw Exception("下载失败（$code）")
-            val total = conn.contentLengthLong
+            if (code == 416) { conn.disconnect(); return }
+            if (code !in 200..299) { conn.disconnect(); throw Exception("下载失败（$code）") }
+            val resumed = code == 206 && existing > 0
+            var done = if (resumed) existing else 0L
+            val total = if (conn.contentLengthLong > 0) done + conn.contentLengthLong else -1L
+            val t0 = System.currentTimeMillis(); var lastReport = 0L
             conn.inputStream.use { input ->
-                file.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024); var done = 0L
+                java.io.FileOutputStream(part, resumed).use { out ->
+                    val buf = ByteArray(64 * 1024)
                     while (true) {
+                        if (isCancelled()) throw Exception("已取消下载")
                         val n = input.read(buf); if (n < 0) break
                         out.write(buf, 0, n); done += n
-                        if (total > 0) onProgress((done * 100 / total).toInt())
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 300) {
+                            lastReport = now
+                            val speed = (done - (if (resumed) existing else 0L)) * 1000 /
+                                maxOf(1L, now - t0) / 1024
+                            onProgress(if (total > 0) (done * 100 / total).toInt() else 0, speed)
+                        }
                     }
                 }
             }
             conn.disconnect()
-            if (file.length() < 1_000_000) throw Exception("下载文件不完整，请重试")
-            return file
+            if (total > 0 && done < total) throw Exception("下载中断，可断点续传")
+            return
         }
-        throw Exception("下载跳转太多，请重试")
+        throw Exception("下载跳转太多")
     }
+
+    /** 校验下载包包名与版本号，防止装到旧包/错包 */
+    fun verifyApk(context: Context, file: File, expectVersion: String): Boolean =
+        runCatching {
+            val info = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+                ?: return false
+            info.packageName == context.packageName &&
+                info.versionName?.removePrefix("v") == expectVersion.removePrefix("v")
+        }.getOrDefault(false)
 
     /** 调起系统安装；没开「安装未知应用」先引导去设置开 */
     fun install(context: Context, file: File): String? {
