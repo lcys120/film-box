@@ -131,8 +131,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uiMode = getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
+        // TV 智能识别：电视系统 / 无触屏盒子 / 大屏横屏设备自动进 TV 大屏布局
+        val cfg = resources.configuration
         val isTv = uiMode.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
-            !packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN) ||
+            (cfg.smallestScreenWidthDp >= 600 &&
+                cfg.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+                !packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY))
         setContent { FilmBoxRoot(isTv) }
     }
 }
@@ -174,6 +179,10 @@ fun FilmBoxRoot(isTv: Boolean) {
     val store = remember { Store(context) }
     var dark by remember { mutableStateOf(store.themeDark) }
     var bigText by remember { mutableStateOf(store.bigText) }
+    var displayMode by remember { mutableStateOf(store.displayMode) }
+    val effectiveTv = when (displayMode) {
+        "tv" -> true; "phone" -> false; else -> isTv
+    }
     MaterialTheme(
         colorScheme = if (dark) darkColorScheme(
             primary = Color(0xFFF5B544), onPrimary = Color(0xFF1A1405),
@@ -195,9 +204,10 @@ fun FilmBoxRoot(isTv: Boolean) {
             )
         ) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                AppShell(isTv, store, dark, bigText,
+                AppShell(effectiveTv, store, dark, bigText,
                     onTheme = { dark = it; store.themeDark = it },
-                    onBigText = { bigText = it; store.bigText = it })
+                    onBigText = { bigText = it; store.bigText = it },
+                    onDisplayMode = { displayMode = it; store.displayMode = it })
             }
         }
     }
@@ -257,14 +267,29 @@ fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () 
 }
 
 @Composable
-fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onTheme: (Boolean) -> Unit, onBigText: (Boolean) -> Unit) {
+fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onTheme: (Boolean) -> Unit, onBigText: (Boolean) -> Unit, onDisplayMode: (String) -> Unit = {}) {
     val scope = rememberCoroutineScope()
     val appContext = LocalContext.current
     // 首次打开预置可选种子直播源（无种子包什么都不做）；已保存源覆盖升级保留
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) { LiveSeed.ensure(appContext, store) }
     }
-    var screen by remember { mutableStateOf<Screen>(Screen.Home) }
+    // 默认进直播/首页（设置可选，TV 智能）
+    var screen by remember {
+        mutableStateOf<Screen>(if (store.startScreen == "live") Screen.Live else Screen.Home)
+    }
+    // 返回层级：播放→详情/列表→首页→退出确认，记住来路逐级返回
+    var backStack by remember { mutableStateOf<List<Screen>>(emptyList()) }
+    var lastScreen by remember { mutableStateOf<Screen?>(null) }
+    var popping by remember { mutableStateOf(false) }
+    var showExit by remember { mutableStateOf(false) }
+    LaunchedEffect(screen) {
+        val last = lastScreen
+        if (!popping && last != null && last != screen && last !is Screen.Play)
+            backStack = (backStack + last).takeLast(12)
+        popping = false
+        lastScreen = screen
+    }
     var config by remember { mutableStateOf<BoxConfig?>(null) }
     var loading by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -431,8 +456,32 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
         if (active.isNotBlank()) loadConfig(active, save = false)
     }
 
-    BackHandler(enabled = screen !is Screen.Home && screen !is Screen.Play) {
-        screen = if (screen is Screen.LiveManage) Screen.Live else Screen.Home
+    BackHandler(enabled = screen !is Screen.Play) {
+        when {
+            screen is Screen.Home -> showExit = true
+            backStack.isNotEmpty() -> {
+                popping = true
+                screen = backStack.last()
+                backStack = backStack.dropLast(1)
+            }
+            else -> { popping = true; screen = Screen.Home }
+        }
+    }
+    if (showExit) {
+        AlertDialog(
+            onDismissRequest = { showExit = false },
+            title = { Text("退出影视盒子？") },
+            text = { Text("确定要退出吗？") },
+            confirmButton = {
+                Button(onClick = {
+                    showExit = false
+                    (appContext as? android.app.Activity)?.finish()
+                }) { Text("退出") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExit = false }) { Text("继续看") }
+            }
+        )
     }
 
     if (screen !is Screen.Play) updateInfo?.let { info ->
@@ -460,15 +509,22 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
             ) {
                 Text("影视盒子", fontSize = if (isTv) 26.sp else 20.sp, fontWeight = FontWeight.Bold,
                     color = Color(0xFFF5B544))
-                Text(if (isTv) "TV版 v1.7" else "v1.7", fontSize = 12.sp,
+                Text(if (isTv) "TV版 v1.8" else "v1.8", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 Spacer(Modifier.height(12.dp))
-                val firstNavFocus = remember { FocusRequester() }
-                LaunchedEffect(Unit) { if (isTv) runCatching { firstNavFocus.requestFocus() } }
+                val navFocus = remember { tabs.map { FocusRequester() } }
+                LaunchedEffect(Unit) {
+                    if (isTv) {
+                        val idx = tabs.indexOfFirst {
+                            it.first == ScreenCache.navFocusLabel || it.second == screen
+                        }.coerceAtLeast(0)
+                        runCatching { navFocus[idx].requestFocus() }
+                    }
+                }
                 tabs.forEachIndexed { i, (label, target) ->
                     NavItem(label, selected = screen == target, big = isTv,
-                        modifier = if (i == 0) Modifier.focusRequester(firstNavFocus) else Modifier
-                    ) { screen = target }
+                        modifier = Modifier.focusRequester(navFocus[i])
+                    ) { ScreenCache.navFocusLabel = label; screen = target }
                 }
                 Spacer(Modifier.weight(1f))
             }
@@ -482,7 +538,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                 ) {
                     Text("影视盒子", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
                     Spacer(Modifier.width(8.dp))
-                    Text("v1.7", fontSize = 12.sp,
+                    Text("v1.8", fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
@@ -543,6 +599,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                             )
                         })
                     Screen.Settings -> SettingsScreen(isTv, store, dark, onTheme, bigText, onBigText,
+                        onDisplayMode = onDisplayMode,
                         onImport = { screen = Screen.Import },
                         onLoadConfig = { loadConfig(it) },
                         onClearConfig = { config = null; message = "源配置已删除，导入新的配置就能继续看。" },
@@ -804,6 +861,10 @@ object ScreenCache {
         val group: String?, val sourceName: String, val programmes: List<Programme>,
         val scrollIndex: Int, val scrollOffset: Int)
     var live: LiveState? = null
+    // 遥控器焦点记忆：返回页面恢复到上次焦点位置
+    var liveFocusUrl: String = ""
+    var homeFocusId: String = ""
+    var navFocusLabel: String = ""
     data class SiteState(val cats: List<Category>, val vods: List<Vod>,
         val selected: String?, val page: Int)
     val siteHome = mutableMapOf<String, SiteState>()
@@ -882,6 +943,12 @@ fun SectionTitle(text: String, sub: String = "") {
 @Composable
 fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
+    val focusReq = remember { FocusRequester() }
+    // 焦点记忆：返回首页恢复到上次停留的海报
+    LaunchedEffect(Unit) {
+        if (isTv && ScreenCache.homeFocusId == vod.id && vod.id.isNotBlank())
+            runCatching { focusReq.requestFocus() }
+    }
     val scale by animateFloatAsState(if (focused) 1.08f else 1f, label = "posterFocus")
     Column(
         Modifier.scale(scale)
@@ -894,7 +961,11 @@ fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
                 if (focused) Color(0xFFF5B544) else Color.Transparent,
                 RoundedCornerShape(12.dp)
             )
-            .onFocusChanged { focused = it.isFocused }
+            .focusRequester(focusReq)
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused && vod.id.isNotBlank()) ScreenCache.homeFocusId = vod.id
+            }
             .clickable { onClick() }
             .padding(4.dp)
     ) {
@@ -1851,6 +1922,11 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
     var programmes by remember { mutableStateOf(cachedLive?.programmes ?: emptyList()) }
     var channelKeyword by remember { mutableStateOf("") }
     var favorites by remember { mutableStateOf(store.liveFavorites) }
+    var speeds by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var sortBySpeed by remember { mutableStateOf(false) }
+    var liveMsg by remember { mutableStateOf<String?>(null) }
+    var liveBusy by remember { mutableStateOf(false) }
+    val autoCleanedFor = remember { mutableSetOf<String>() }
     val liveGridState = rememberLazyGridState(
         cachedLive?.scrollIndex ?: 0, cachedLive?.scrollOffset ?: 0)
     fun saveLiveCache() {
@@ -1884,9 +1960,10 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
             val start = System.currentTimeMillis()
             try {
                 val raw = withContext(Dispatchers.IO) { LiveProbe.fetchRaw(context, entry) }
-                val parsed = withContext(Dispatchers.Default) {
-                    LiveParser.parse(raw, entry.name, entry.url)
-                }
+                val parsed = LiveCheck.filterRemoved(store, entry,
+                    withContext(Dispatchers.Default) {
+                        LiveParser.parse(raw, entry.name, entry.url)
+                    })
                 if (parsed.isEmpty()) {
                     store.saveLiveHealth(entry.url, -1L)
                     if (!silent) error = "「${entry.name}」没解析到频道，换一条直播源试试（右上管理里可切换/检测）"
@@ -1903,7 +1980,38 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                     }
                     if (!entry.isLocal)
                         store.liveUrls = (listOf(entry.url) + store.liveUrls).distinct()
+                    speeds = store.channelSpeeds(entry.url)
                     saveLiveCache(); loadEpg(entry.epg)
+                    // 无效直播自动清理：后台检测不阻塞看直播，6 小时内不重复
+                    if (store.liveAutoClean && entry.url !in autoCleanedFor &&
+                        System.currentTimeMillis() - store.lastLiveCleanAt(entry.url) > 6 * 3600_000L
+                    ) {
+                        autoCleanedFor.add(entry.url)
+                        scope.launch {
+                            liveBusy = true
+                            val result = runCatching {
+                                LiveCheck.clean(context, store, listOf(entry)) { liveMsg = it }
+                            }.getOrNull()
+                            liveBusy = false
+                            if (result != null) {
+                                liveMsg = result.message
+                                val kept = result.keptBySource[entry.url]
+                                if (kept != null && store.activeLiveUrl == entry.url) {
+                                    channels = kept
+                                    speeds = store.channelSpeeds(entry.url)
+                                    saveLiveCache()
+                                }
+                                liveEntries = store.liveEntries
+                                if (store.activeLiveUrl != entry.url &&
+                                    store.liveEntries.isNotEmpty()) {
+                                    val next = store.liveEntries.firstOrNull {
+                                        it.url == store.activeLiveUrl
+                                    } ?: store.liveEntries.first()
+                                    loadLive(next)
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 store.saveLiveHealth(entry.url, -1L)
@@ -1931,6 +2039,11 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
     val shown = channels.filter { ch ->
         (group == null || ch.group == group || (group == "★ 收藏" && ch.url in favorites)) &&
         (channelKeyword.isBlank() || channelKeyword in ch.name)
+    }.let { list ->
+        if (sortBySpeed) list.sortedWith(
+            compareBy({ (speeds[it.name] ?: Long.MAX_VALUE) < 0 },
+                { speeds[it.name] ?: Long.MAX_VALUE }))
+        else list
     }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -1938,20 +2051,33 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
     fun ChannelCard(ch: Channel) {
         var focused by remember { mutableStateOf(false) }
         val epgText = EpgParser.nowNext(programmes, ch.name)
+        val focusReq = remember { FocusRequester() }
+        // 焦点记忆：从播放返回恢复到上次停留/观看的频道
+        LaunchedEffect(Unit) {
+            if (isTv && (ScreenCache.liveFocusUrl == ch.url ||
+                    (ScreenCache.liveFocusUrl.isBlank() && store.lastLive == ch.url)))
+                runCatching { focusReq.requestFocus() }
+        }
         Row(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                 .background(if (focused) Color(0xFFF5B544) else MaterialTheme.colorScheme.surface)
                 .border(if (store.lastLive == ch.url) 2.dp else 0.dp,
                     if (store.lastLive == ch.url) Color(0xFFF5B544) else Color.Transparent,
                     RoundedCornerShape(12.dp))
-                .onFocusChanged { focused = it.isFocused }
+                .focusRequester(focusReq)
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (it.isFocused) ScreenCache.liveFocusUrl = ch.url
+                }
                 .clickable {
-                    store.lastLive = ch.url; saveLiveCache()
+                    store.lastLive = ch.url; ScreenCache.liveFocusUrl = ch.url
+                    saveLiveCache()
                     onPlay(PlayRequest(
                         title = sourceName.ifBlank { "直播" },
                         episodes = shown.map { it.name to it.url },
                         index = shown.indexOf(ch).coerceAtLeast(0),
-                        isLive = true))
+                        isLive = true,
+                        altUrls = shown.map { it.urls }))
                 }
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -1975,6 +2101,13 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                         color = if (focused) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface)
                     Text("● 直播", fontSize = 10.sp, color = Color(0xFFE5484D),
                         fontWeight = FontWeight.Bold)
+                    speeds[ch.name]?.let { ms ->
+                        Text(if (ms >= 0) "${ms}ms" else "不可用", fontSize = 10.sp,
+                            color = if (ms >= 0) Color(0xFF1E9E4A) else Color(0xFFE5484D),
+                            fontWeight = FontWeight.Bold)
+                    }
+                    if (ch.urls.size > 1) Text("备用线路${ch.urls.size - 1}条",
+                        fontSize = 10.sp, color = Color(0xFFF5B544))
                     if (store.lastLive == ch.url) Text("上次看", fontSize = 10.sp,
                         color = Color(0xFFF5B544), fontWeight = FontWeight.Bold)
                 }
@@ -2002,7 +2135,41 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
             Spacer(Modifier.weight(1f))
+            Chip(if (liveBusy) "检测中…" else "测速") {
+                if (!liveBusy && channels.isNotEmpty()) {
+                    liveBusy = true; liveMsg = "正在测速 ${channels.size} 个频道…"
+                    scope.launch {
+                        val result = LiveCheck.testChannels(channels) { d, t ->
+                            liveMsg = "测速中 $d/$t 个频道…"
+                        }
+                        // 失败重试一次再判定不可用
+                        val failed = channels.filter { (result[it.name] ?: -1L) < 0 }
+                        val merged = if (failed.isEmpty()) result else
+                            result + LiveCheck.testChannels(failed) { d, t ->
+                                liveMsg = "重试未通过频道 $d/$t…"
+                            }
+                        speeds = merged
+                        store.activeLiveUrl.takeIf { it.isNotBlank() }?.let {
+                            store.saveChannelSpeeds(it, merged)
+                        }
+                        liveBusy = false
+                        val ok = merged.values.count { it >= 0 }
+                        liveMsg = "测速完成：可用 $ok 个，不可用 ${merged.size - ok} 个" +
+                            "（点「按速度排序」快的在前；清理无效在直播源管理）"
+                    }
+                }
+            }
+            Chip("按速度排序", selected = sortBySpeed) { sortBySpeed = !sortBySpeed }
             Chip("直播源管理") { onManage() }
+        }
+        liveMsg?.let {
+            Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (liveBusy) {
+                    CircularProgressIndicator(Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+            }
         }
         // 紧凑选源：保存的源 + 配置自带源，一行横滑点选切换
         val configOnly = config?.lives.orEmpty()
@@ -2164,6 +2331,7 @@ fun MineScreen(
 fun SettingsScreen(
     isTv: Boolean, store: Store, dark: Boolean, onTheme: (Boolean) -> Unit,
     bigText: Boolean, onBigText: (Boolean) -> Unit,
+    onDisplayMode: (String) -> Unit = {},
     onImport: () -> Unit, onLoadConfig: (String) -> Unit,
     onClearConfig: () -> Unit, onPushReceive: () -> Unit,
     onLiveManage: () -> Unit, config: BoxConfig?
@@ -2195,6 +2363,7 @@ fun SettingsScreen(
     var selectedSites by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmBatchSites by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val settingsContext = LocalContext.current
     var speed by remember { mutableStateOf(store.defaultSpeed) }
     var buffer by remember { mutableIntStateOf(store.bufferSeconds) }
     var softDecode by remember { mutableStateOf(store.softDecode) }
@@ -2535,6 +2704,98 @@ fun SettingsScreen(
         item {
             Column(Modifier.clip(RoundedCornerShape(12.dp))
                 .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
+                Text("直播清理与 TV 智能", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(8.dp))
+                var autoClean by remember { mutableStateOf(store.liveAutoClean) }
+                var cleanBusy by remember { mutableStateOf(false) }
+                var cleanMsg by remember { mutableStateOf(store.lastCleanMsg) }
+                Text("无效直播自动删除：在本机当前网络检测频道，不成功重试一次后直接删除、" +
+                    "只留可用；整源无可用频道自动删源并切换。检测在后台进行，不阻塞看直播。",
+                    fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip("自动清理开", selected = autoClean) {
+                        autoClean = true; store.liveAutoClean = true
+                    }
+                    Chip("自动清理关", selected = !autoClean) {
+                        autoClean = false; store.liveAutoClean = false
+                    }
+                    Chip(if (cleanBusy) "清理中…" else "一键清理无效直播") {
+                        if (!cleanBusy && store.liveEntries.isNotEmpty()) {
+                            cleanBusy = true
+                            scope.launch {
+                                val result = runCatching {
+                                    LiveCheck.clean(settingsContext, store,
+                                        store.liveEntries) { cleanMsg = it }
+                                }.getOrElse {
+                                    cleanMsg = "清理失败：${it.message ?: "网络问题"}，未删除"
+                                    null
+                                }
+                                if (result != null) {
+                                    cleanMsg = result.message
+                                    ScreenCache.live = null
+                                }
+                                cleanBusy = false
+                            }
+                        } else if (store.liveEntries.isEmpty()) {
+                            cleanMsg = "还没有保存的直播源，先在直播源管理里添加"
+                        }
+                    }
+                }
+                if (cleanMsg.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(cleanMsg, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary)
+                }
+                Spacer(Modifier.height(14.dp))
+                var boot by remember { mutableStateOf(store.bootAutoStart) }
+                Text("开机自启（电视开机自动打开影视盒子）", fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip("开机自启开", selected = boot) {
+                        boot = true; store.bootAutoStart = true
+                    }
+                    Chip("开机自启关", selected = !boot) {
+                        boot = false; store.bootAutoStart = false
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                var startLive by remember { mutableStateOf(store.startScreen == "live") }
+                Text("打开应用默认进入", fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip("默认首页", selected = !startLive) {
+                        startLive = false; store.startScreen = "home"
+                    }
+                    Chip("默认直播", selected = startLive) {
+                        startLive = true; store.startScreen = "live"
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                var dispMode by remember { mutableStateOf(store.displayMode) }
+                Text("显示模式（自动识别电视大屏布局）", fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip("自动识别", selected = dispMode == "auto") {
+                        dispMode = "auto"; onDisplayMode("auto")
+                    }
+                    Chip("电视大屏", selected = dispMode == "tv") {
+                        dispMode = "tv"; onDisplayMode("tv")
+                    }
+                    Chip("手机模式", selected = dispMode == "phone") {
+                        dispMode = "phone"; onDisplayMode("phone")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("遥控器：方向键移动、确定打开、返回逐级后退（播放→列表→首页→退出确认），" +
+                    "直播上下换台、左右快进退、数字键选台、菜单键控制条；返回页面恢复上次焦点位置。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+            }
+        }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
                 Text("外观", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2636,7 +2897,7 @@ fun SettingsScreen(
             }
         }
         item {
-            Text("影视盒子 v1.7 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
+            Text("影视盒子 v1.8 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
         }
@@ -2857,7 +3118,7 @@ fun ImportScreen(
 fun StatusBadge(status: String?, active: Boolean = false) {
     val (label, bg, fg) = when {
         active -> Triple("● 当前使用", Color(0xFFF5B544), Color(0xFF1A1405))
-        status == "可用" -> Triple("✓ 可用", Color(0xFF1E9E4A), Color.White)
+        status?.startsWith("可用") == true -> Triple("✓ $status", Color(0xFF1E9E4A), Color.White)
         status == "不可用" -> Triple("✕ 不可用", Color(0xFF555B68), Color.White)
         else -> Triple("未检测", Color(0xFF3A3F4A), Color(0xFFCCCCCC))
     }

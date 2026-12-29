@@ -66,6 +66,7 @@ suspend fun importLiveText(context: Context, store: Store, text: String): String
         }
         val entry = LiveEntry("我的直播源", "local:$fileName", channels = count)
         store.liveEntries = (listOf(entry) + store.liveEntries).distinctBy { it.url }
+        store.clearRemovedLiveSource(entry.url); store.clearRemovedChannels(entry.url)
         store.saveLiveHealth(entry.url, 1L)
         store.activeLiveUrl = entry.url
         return "导入成功：播放列表 $count 个频道，已保存到本机并切换使用"
@@ -89,6 +90,7 @@ suspend fun importLiveText(context: Context, store: Store, text: String): String
     val skipped = results.size - usable.size
     if (usable.isEmpty())
         return "导入失败：${results.size} 条直播源全部不可用，未导入未保存。已保存的源还在，换一份清单重试"
+    usable.forEach { store.clearRemovedLiveSource(it.url); store.clearRemovedChannels(it.url) }
     store.liveEntries = (usable + store.liveEntries).distinctBy { it.url }
     store.activeLiveUrl = usable.first().url
     return "导入成功：可用 ${usable.size} 条已保留并切换到「${usable.first().name}」" +
@@ -212,6 +214,52 @@ fun LiveManageScreen(
                     if (selected.isNotEmpty()) confirmBatch = true
                 }
             }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 8.dp)
+            ) {
+                Chip(if (busy) "测速中…" else "一键测速并按速度排序") {
+                    if (!busy && entries.isNotEmpty()) {
+                        busy = true; notice = "正在测速全部直播源…"
+                        scope.launch {
+                            val ranked = LiveCheck.speedTestSources(context, store, entries) {
+                                notice = it
+                            }
+                            // 按速度排序保存：快的在前，不可用在最后
+                            val order = ranked.map { it.first.url }
+                            store.liveEntries = store.liveEntries
+                                .sortedBy { order.indexOf(it.url).takeIf { i -> i >= 0 } ?: Int.MAX_VALUE }
+                            busy = false; refresh()
+                            val ok = ranked.count { it.second >= 0 }
+                            notice = "测速完成：可用 $ok 条已按速度排序" +
+                                (ranked.firstOrNull { it.second >= 0 }?.let {
+                                    "，最快「${it.first.name}」${it.second}ms"
+                                } ?: "") +
+                                (if (ok < ranked.size) "，不可用 ${ranked.size - ok} 条排在最后" else "")
+                        }
+                    }
+                }
+                Chip(if (busy) "清理中…" else "清理无效直播") {
+                    if (!busy && entries.isNotEmpty()) {
+                        busy = true; notice = "正在检测全部频道，无效的重试一次后删除…"
+                        scope.launch {
+                            val result = runCatching {
+                                LiveCheck.clean(context, store, entries) { notice = it }
+                            }.getOrNull()
+                            busy = false; refresh()
+                            ScreenCache.live = null
+                            notice = result?.message ?: "清理失败，未删除，稍后再试"
+                        }
+                    }
+                }
+                var autoClean by remember { mutableStateOf(store.liveAutoClean) }
+                Chip(if (autoClean) "自动清理：开" else "自动清理：关", selected = autoClean) {
+                    autoClean = !autoClean; store.liveAutoClean = autoClean
+                    notice = if (autoClean)
+                        "已开启：打开直播页时后台检测，无效频道重试一次后自动删除"
+                    else "已关闭自动清理，可点「清理无效直播」手动清理"
+                }
+            }
         }
         notice?.let {
             item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) }
@@ -231,7 +279,10 @@ fun LiveManageScreen(
                 val ms = health[entry.url]
                 LiveEntryRow(
                     entry = entry,
-                    status = when { ms == null -> "未检测"; ms < 0 -> "不可用"; else -> "可用" },
+                    status = when {
+                        ms == null -> "未检测"; ms < 0 -> "不可用"
+                        ms > 1 -> "可用 · ${ms}ms"; else -> "可用"
+                    },
                     active = store.activeLiveUrl == entry.url,
                     checked = if (selected.isEmpty()) null else entry.url in selected,
                     onClick = {
@@ -407,10 +458,10 @@ fun LiveEntryRow(
             .background(if (focused) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.surface)
             .border(
-                when { active -> 2.dp; status == "可用" -> 1.dp; else -> 0.dp },
+                when { active -> 2.dp; status?.startsWith("可用") == true -> 1.dp; else -> 0.dp },
                 when {
                     active -> MaterialTheme.colorScheme.primary
-                    status == "可用" -> Color(0xFF1E9E4A)
+                    status?.startsWith("可用") == true -> Color(0xFF1E9E4A)
                     else -> Color.Transparent
                 },
                 RoundedCornerShape(10.dp)

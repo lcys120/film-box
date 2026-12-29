@@ -90,7 +90,11 @@ data class Vod(
     }
 }
 
-data class Channel(val group: String, val name: String, val url: String, val logo: String = "")
+/** 直播频道：同名多地址合并为一个频道，urls 是全部线路（第一条为主线路，其余备用） */
+data class Channel(
+    val group: String, val name: String, val url: String, val logo: String = "",
+    val urls: List<String> = listOf(url)
+)
 
 data class HistoryItem(
     val siteKey: String,
@@ -563,8 +567,10 @@ object LiveParser {
         val text = raw.trim().trimStart('﻿')
         val parsed = if (text.startsWith("#EXTM3U") || text.contains("#EXTINF")) parseM3u(text)
             else parseTxt(text)
-        if (parsed.isNotEmpty()) return parsed
-        // 单条直播流地址（.m3u8 本身就是一个频道）
+        if (parsed.isNotEmpty()) return mergeBackups(parsed)
+        // 单条直播流地址（.m3u8 / RTSP 本身就是一个频道）
+        if (fallbackUrl.startsWith("rtsp://", true))
+            return listOf(Channel("直播", fallbackName.ifBlank { "直播频道" }, fallbackUrl))
         if (fallbackUrl.startsWith("http") &&
             (text.contains("#EXT-X-") || fallbackUrl.contains(".m3u8")))
             return listOf(Channel("直播", fallbackName.ifBlank { "直播频道" }, fallbackUrl))
@@ -576,6 +582,14 @@ object LiveParser {
         val t = text.trim().trimStart('﻿')
         return t.startsWith("#EXTM3U") || t.contains("#EXTINF") || t.contains("#genre#")
     }
+
+    /** 同分组同名多地址合并：保留为备用线路，播放失败自动换，清理时全失败才删频道 */
+    private fun mergeBackups(channels: List<Channel>): List<Channel> =
+        channels.groupBy { it.group to it.name }.values.map { same ->
+            val urls = same.map { it.url }.distinct()
+            same.first().copy(url = urls.first(), urls = urls,
+                logo = same.firstOrNull { it.logo.isNotBlank() }?.logo ?: "")
+        }
 
     private fun parseM3u(text: String): List<Channel> {
         val out = mutableListOf<Channel>()
@@ -591,7 +605,8 @@ object LiveParser {
                     logo = Regex("""tvg-logo="([^"]*)"""").find(l)?.groupValues?.get(1) ?: ""
                     name = l.substringAfterLast(",").trim()
                 }
-                l.startsWith("http") && name.isNotBlank() -> {
+                (l.startsWith("http") || l.startsWith("rtsp://", true) ||
+                    l.startsWith("rtmp://", true)) && name.isNotBlank() -> {
                     out.add(Channel(group, name, l, logo)); name = ""; logo = ""
                 }
             }
@@ -609,9 +624,9 @@ object LiveParser {
                 group = l.substringBefore(",").substringBefore("，").trim().ifBlank { "默认分组" }
                 continue
             }
-            val idx = l.indexOf(",http").takeIf { it > 0 } ?: l.indexOf("，http").takeIf { it > 0 }
-            if (idx != null) {
-                out.add(Channel(group, l.substring(0, idx).trim(), l.substring(idx + 1).trim()))
+            val m = Regex("""[,，]((?:https?|rtsp|rtmp)://\S+)""").find(l)
+            if (m != null && m.range.first > 0) {
+                out.add(Channel(group, l.substring(0, m.range.first).trim(), m.groupValues[1].trim()))
             }
         }
         return out
@@ -689,6 +704,87 @@ class Store(context: Context) {
     var liveSeedDone: Boolean
         get() = prefs.getBoolean("live_seed_done", false)
         set(v) = prefs.edit().putBoolean("live_seed_done", v).apply()
+
+    /** 种子版本标记：新版种子只补缺失的源，已删源/已删无效频道不复活 */
+    var liveSeedVersion: Int
+        get() = prefs.getInt("live_seed_version", 0)
+        set(v) = prefs.edit().putInt("live_seed_version", v).apply()
+
+    /** 无效直播自动清理开关（默认开，设置可关） */
+    var liveAutoClean: Boolean
+        get() = prefs.getBoolean("live_auto_clean", true)
+        set(v) = prefs.edit().putBoolean("live_auto_clean", v).apply()
+
+    /** TV 智能：开机自启（默认关）/ 默认进直播或首页 / 显示模式 auto|tv|phone */
+    var bootAutoStart: Boolean
+        get() = prefs.getBoolean("boot_auto_start", false)
+        set(v) = prefs.edit().putBoolean("boot_auto_start", v).apply()
+    var startScreen: String
+        get() = prefs.getString("start_screen", "home") ?: "home"
+        set(v) = prefs.edit().putString("start_screen", v).apply()
+    var displayMode: String
+        get() = prefs.getString("display_mode", "auto") ?: "auto"
+        set(v) = prefs.edit().putString("display_mode", v).apply()
+
+    var lastCleanMsg: String
+        get() = prefs.getString("live_clean_msg", "") ?: ""
+        set(v) = prefs.edit().putString("live_clean_msg", v).apply()
+
+    // 已清理删除的频道（源地址 -> 频道名+线路地址），持久化不复活
+    fun removedChannelKeys(sourceUrl: String): Set<String> =
+        prefs.getString("live_removed_channels", "")!!.split("\n")
+            .filter { it.isNotBlank() }.mapNotNull { line ->
+                val p = line.split("\t")
+                if (p.size >= 3 && p[0] == sourceUrl) "${p[1]}\t${p[2]}" else null
+            }.toSet()
+    fun addRemovedChannels(sourceUrl: String, channels: List<Channel>) {
+        val old = prefs.getString("live_removed_channels", "")!!
+            .split("\n").filter { it.isNotBlank() }
+        val add = channels.flatMap { ch -> ch.urls.map { u -> "$sourceUrl\t${ch.name}\t$u" } }
+        prefs.edit().putString("live_removed_channels",
+            (old + add).distinct().joinToString("\n")).apply()
+    }
+    fun clearRemovedChannels(sourceUrl: String) {
+        val keep = prefs.getString("live_removed_channels", "")!!.split("\n")
+            .filter { it.isNotBlank() && it.substringBefore("\t") != sourceUrl }
+        prefs.edit().putString("live_removed_channels", keep.joinToString("\n")).apply()
+    }
+
+    // 整源无可用频道被自动删除的源，种子补源时不复活；手动重新导入时清除
+    fun removedLiveSources(): Set<String> =
+        prefs.getString("live_removed_sources", "")!!.split("\n")
+            .filter { it.isNotBlank() }.toSet()
+    fun addRemovedLiveSource(url: String) = prefs.edit().putString(
+        "live_removed_sources", (removedLiveSources() + url).joinToString("\n")).apply()
+    fun clearRemovedLiveSource(url: String) = prefs.edit().putString(
+        "live_removed_sources", (removedLiveSources() - url).joinToString("\n")).apply()
+
+    // 频道测速结果（源地址 -> 频道名 -> 延迟ms），直播页显示与按速度排序
+    fun channelSpeeds(sourceUrl: String): Map<String, Long> =
+        prefs.getString("live_channel_speeds", "")!!.split("\n")
+            .filter { it.isNotBlank() }.mapNotNull { line ->
+                val p = line.split("\t")
+                if (p.size >= 3 && p[0] == sourceUrl)
+                    p[1] to (p[2].toLongOrNull() ?: -1L) else null
+            }.toMap()
+    fun saveChannelSpeeds(sourceUrl: String, speeds: Map<String, Long>) {
+        val keep = prefs.getString("live_channel_speeds", "")!!.split("\n")
+            .filter { it.isNotBlank() && it.substringBefore("\t") != sourceUrl }
+        val add = speeds.map { (name, ms) -> "$sourceUrl\t$name\t$ms" }
+        prefs.edit().putString("live_channel_speeds",
+            (keep + add).joinToString("\n")).apply()
+    }
+
+    fun lastLiveCleanAt(sourceUrl: String): Long =
+        prefs.getString("live_clean_at", "")!!.split("\n")
+            .firstOrNull { it.startsWith("$sourceUrl\t") }
+            ?.substringAfter("\t")?.toLongOrNull() ?: 0L
+    fun setLastLiveCleanAt(sourceUrl: String, at: Long) {
+        val keep = prefs.getString("live_clean_at", "")!!.split("\n")
+            .filter { it.isNotBlank() && it.substringBefore("\t") != sourceUrl }
+        prefs.edit().putString("live_clean_at",
+            (keep + "$sourceUrl\t$at").joinToString("\n")).apply()
+    }
 
     fun liveHealth(): Map<String, Long> =
         prefs.getString("live_health", "")!!.split("\n").filter { it.isNotBlank() }
@@ -1021,30 +1117,82 @@ object LiveProbe {
     }
 }
 
-/** 可选种子：构建时若 assets 里放了 live_seed.txt，首次打开自动预置到本机直播源。
- *  公开构建不带种子文件，什么都不预置；预置只做一次，用户删改后不重复覆盖，
- *  之后覆盖安装任何版本，已保存的直播源都保留在本机。 */
+/** 可选种子：构建时若 assets 里放了 live_seed.txt，自动预置到本机直播源。
+ *  公开构建不带种子文件，什么都不预置。种子带版本号
+ *  （assets/live_seed_version.txt）：覆盖升级时只补缺失的源，
+ *  用户已删的源、自动清理删掉的无效频道都不复活，
+ *  已保存的源和当前使用源不被覆盖。
+ *  种子清单一行一条「名称<TAB>地址」，地址可以是网络地址，
+ *  也可以是 asset:文件名（整份播放列表随包预置到本机）。 */
 object LiveSeed {
     fun ensure(context: Context, store: Store) {
         store.migrateLiveUrls()
-        if (store.liveSeedDone) return
         val text = runCatching {
             context.assets.open("live_seed.txt").bufferedReader(Charsets.UTF_8).readText()
         }.getOrNull() ?: return // 无种子：不标记，带种子的包覆盖进来时再预置
+        val version = runCatching {
+            context.assets.open("live_seed_version.txt").bufferedReader(Charsets.UTF_8)
+                .readText().trim().toInt()
+        }.getOrDefault(1)
+        val stored = if (store.liveSeedDone && store.liveSeedVersion == 0) 1
+            else store.liveSeedVersion
+        if (version <= stored) return
         runCatching {
-            val seeded: List<LiveEntry> = if (LiveParser.isPlaylist(text)) {
+            val seeded = mutableListOf<LiveEntry>()
+            if (LiveParser.isPlaylist(text)) {
                 val count = LiveParser.parse(text).size
-                if (count == 0) return
-                val fileName = "live_seed_playlist.txt"
-                java.io.File(context.filesDir, fileName).writeText(text, Charsets.UTF_8)
-                listOf(LiveEntry("我的直播源", "local:$fileName", channels = count))
+                if (count > 0) {
+                    val fileName = "live_seed_playlist.txt"
+                    val f = java.io.File(context.filesDir, fileName)
+                    if (!f.exists()) f.writeText(text, Charsets.UTF_8)
+                    seeded.add(LiveEntry("我的直播源", "local:$fileName", channels = count))
+                }
             } else {
-                LiveListParser.parse(text)
+                for (line in text.lineSequence()) {
+                    val l = line.trim()
+                    if (l.isBlank() || l.startsWith("#")) continue
+                    val parts = l.split("\t", limit = 2)
+                    val name: String
+                    val addr: String
+                    if (parts.size == 2) { name = parts[0].trim(); addr = parts[1].trim() }
+                    else {
+                        val m = Regex("""(https?://\S+|asset:\S+)""").find(l) ?: continue
+                        addr = m.value
+                        name = l.substring(0, m.range.first).trim().ifBlank { "直播源" }
+                    }
+                    when {
+                        addr.startsWith("asset:") -> {
+                            val assetName = addr.removePrefix("asset:")
+                            val content = runCatching {
+                                context.assets.open(assetName)
+                                    .bufferedReader(Charsets.UTF_8).readText()
+                            }.getOrNull() ?: continue
+                            val count = LiveParser.parse(content).size
+                            if (count == 0) continue
+                            val fileName = "live_seed_$assetName"
+                            val f = java.io.File(context.filesDir, fileName)
+                            if (!f.exists()) f.writeText(content, Charsets.UTF_8)
+                            seeded.add(LiveEntry(name, "local:$fileName", channels = count))
+                        }
+                        addr.startsWith("http") -> seeded.add(LiveEntry(name, addr))
+                    }
+                }
+                if (seeded.isEmpty()) seeded.addAll(LiveListParser.parse(text))
             }
-            if (seeded.isEmpty()) return
-            store.liveEntries = (seeded + store.liveEntries).distinctBy { it.url }
-            seeded.forEach { store.saveLiveHealth(it.url, 1L) }
-            store.activeLiveUrl = seeded.first().url
+            // 只补缺失的源；被自动清理删掉的整源不复活
+            val removed = store.removedLiveSources()
+            val missing = seeded.filter { s ->
+                s.url !in removed && store.liveEntries.none { it.url == s.url }
+            }
+            if (missing.isNotEmpty()) {
+                store.liveEntries = (missing + store.liveEntries).distinctBy { it.url }
+                missing.forEach { store.saveLiveHealth(it.url, 1L) }
+            }
+            if (store.activeLiveUrl.isBlank() ||
+                store.liveEntries.none { it.url == store.activeLiveUrl }) {
+                store.activeLiveUrl = store.liveEntries.firstOrNull()?.url ?: ""
+            }
+            store.liveSeedVersion = version
             store.liveSeedDone = true
         }
     }

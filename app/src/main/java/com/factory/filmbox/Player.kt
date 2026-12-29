@@ -78,6 +78,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -93,7 +94,9 @@ data class PlayRequest(
     val headers: Map<String, String> = emptyMap(),
     val onProgress: (episodeIndex: Int, positionMs: Long) -> Unit = { _, _ -> },
     /** 自动连播/手动下一集时解析下一集地址（同线路）；null 表示地址已可直接播 */
-    val resolveEpisode: (suspend (Int) -> Pair<String, Map<String, String>>)? = null
+    val resolveEpisode: (suspend (Int) -> Pair<String, Map<String, String>>)? = null,
+    /** 直播同名备用线路（与 episodes 一一对应），播放失败自动换下一条 */
+    val altUrls: List<List<String>> = emptyList()
 )
 
 /** 播放器实例跨页面复用：返回详情不释放、不丢缓冲，重进同一集直接续播 */
@@ -128,6 +131,9 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     var seekJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var playing by remember { mutableStateOf(true) }
     var retriedAlt by remember { mutableStateOf(false) }
+    var altIndex by remember { mutableIntStateOf(0) }
+    var digitBuffer by remember { mutableStateOf("") }
+    var digitJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     // 手机默认竖屏播放，手动点「横屏」才横屏全屏；TV 保持横屏大屏
     var landscapeMode by remember { mutableStateOf(isTv) }
     val portrait = !isTv && !landscapeMode
@@ -222,11 +228,12 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             }
     }
 
-    fun playAt(i: Int, resumeMs: Long = 0, force: Boolean = false) {
+    fun playAt(i: Int, resumeMs: Long = 0, force: Boolean = false, urlOverride: String? = null) {
         if (episodesState.isEmpty()) return
         index = i.coerceIn(0, episodesState.size - 1)
+        if (urlOverride == null) altIndex = 0
         error = null
-        val url = episodesState[index].second
+        val url = urlOverride ?: episodesState[index].second
         // 同一集/同一台且播放器还在：不重新解析、不重新 prepare，保留缓冲直接续播
         if (!force && url.isNotBlank() && url == PlayerHolder.url &&
             player.currentMediaItem != null &&
@@ -254,11 +261,13 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     putAll(headersState)
                 })
         val lower = url.lowercase()
-        val source = if (lower.contains(".m3u8") || lower.contains("/hls/") ||
-            lower.contains("m3u8")) {
-            HlsMediaSource.Factory(httpFactory).createMediaSource(item)
-        } else {
-            DefaultMediaSourceFactory(httpFactory).createMediaSource(item)
+        val source = when {
+            lower.startsWith("rtsp://") ->
+                RtspMediaSource.Factory().createMediaSource(item)
+            lower.contains(".m3u8") || lower.contains("/hls/") ||
+                lower.contains("m3u8") ->
+                HlsMediaSource.Factory(httpFactory).createMediaSource(item)
+            else -> DefaultMediaSourceFactory(httpFactory).createMediaSource(item)
         }
         PlayerHolder.url = url
         player.setMediaSource(source)
@@ -292,7 +301,6 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
 
     // 遥控器连续左右：先累积目标位置显示，停按 400ms 后只 seek 一次，不卡不跳
     fun seekBy(deltaMs: Long) {
-        if (request.isLive) return
         val base = pendingSeekMs ?: player.currentPosition
         val dur = player.duration.takeIf { it != C.TIME_UNSET } ?: Long.MAX_VALUE
         val target = (base + deltaMs).coerceIn(0, dur)
@@ -335,6 +343,15 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     resumeAtMs = player.currentPosition.coerceAtLeast(0)
                     error = "硬件加速解码失败，已自动切换软解重试…"
                     playerGen++
+                    return
+                }
+                // 直播同名备用线路：当前线路失败自动换下一条，全失败才报错
+                val alts = request.altUrls.getOrNull(index).orEmpty()
+                if (request.isLive && altIndex + 1 < alts.size) {
+                    altIndex++
+                    error = "当前线路播放失败，自动切换备用线路 ${altIndex + 1}/${alts.size}…"
+                    showControls = true
+                    playAt(index, force = true, urlOverride = alts[altIndex])
                     return
                 }
                 // 无扩展名流常被误判：先换一种源类型重试一次，再提示换线路
@@ -463,9 +480,39 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         Key.DirectionUp, Key.DirectionDown,
                         Key.DirectionLeft, Key.DirectionRight
                     )) return@onPreviewKeyEvent false
+                // 数字键选台（直播）：连按数字，停 1.2 秒或按确定跳到该频道
+                val digit = when (ev.key) {
+                    Key.Zero, Key.NumPad0 -> 0; Key.One, Key.NumPad1 -> 1
+                    Key.Two, Key.NumPad2 -> 2; Key.Three, Key.NumPad3 -> 3
+                    Key.Four, Key.NumPad4 -> 4; Key.Five, Key.NumPad5 -> 5
+                    Key.Six, Key.NumPad6 -> 6; Key.Seven, Key.NumPad7 -> 7
+                    Key.Eight, Key.NumPad8 -> 8; Key.Nine, Key.NumPad9 -> 9
+                    else -> null
+                }
+                if (request.isLive && digit != null) {
+                    digitBuffer = (digitBuffer + digit).take(4)
+                    digitJob?.cancel()
+                    digitJob = scope.launch {
+                        delay(1200)
+                        val target = digitBuffer.toIntOrNull()?.minus(1)
+                        digitBuffer = ""
+                        if (target != null && target in episodesState.indices) {
+                            playAt(target); showControls = true
+                        }
+                    }
+                    return@onPreviewKeyEvent true
+                }
                 when (ev.key) {
                     Key.DirectionCenter, Key.Enter -> {
-                        if (!showControls) { showControls = true; true } else false
+                        if (request.isLive && digitBuffer.isNotEmpty()) {
+                            digitJob?.cancel()
+                            val target = digitBuffer.toIntOrNull()?.minus(1)
+                            digitBuffer = ""
+                            if (target != null && target in episodesState.indices) {
+                                playAt(target); showControls = true
+                            }
+                            true
+                        } else if (!showControls) { showControls = true; true } else false
                     }
                     Key.DirectionUp -> {
                         if (request.isLive && index > 0) { playAt(index - 1); showControls = true; true }
@@ -476,14 +523,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                             playAt(index + 1); showControls = true; true
                         } else false
                     }
-                    Key.DirectionLeft -> {
-                        if (!request.isLive) { seekBy(-15000); true }
-                        else false
-                    }
-                    Key.DirectionRight -> {
-                        if (!request.isLive) { seekBy(15000); true }
-                        else false
-                    }
+                    Key.DirectionLeft -> { seekBy(-15000); true }
+                    Key.DirectionRight -> { seekBy(15000); true }
                     Key.MediaPlayPause, Key.Spacebar -> {
                         if (player.isPlaying) player.pause() else player.play(); true
                     }
@@ -510,6 +551,14 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             modifier = Modifier.fillMaxSize().clickable { if (!portrait) showControls = !showControls }
         )
 
+        if (digitBuffer.isNotEmpty()) {
+            Box(Modifier.align(Alignment.TopEnd).padding(24.dp)
+                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 18.dp, vertical = 8.dp)) {
+                Text(digitBuffer, fontSize = 40.sp, fontWeight = FontWeight.Bold,
+                    color = Color(0xFFF5B544))
+            }
+        }
         if (!isTv) {
             Box(
                 Modifier.align(Alignment.CenterStart).fillMaxWidth(0.35f)
@@ -712,6 +761,12 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     if (index < episodesState.size - 1)
                         ControlChip(if (request.isLive) "下一台" else "下一集") {
                             if (request.isLive) playAt(index + 1) else goNext() }
+                    val curAlts = request.altUrls.getOrNull(index).orEmpty()
+                    if (request.isLive && curAlts.size > 1)
+                        ControlChip("线路 ${altIndex + 1}/${curAlts.size} 点换") {
+                            altIndex = (altIndex + 1) % curAlts.size
+                            playAt(index, force = true, urlOverride = curAlts[altIndex])
+                        }
                     listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
                         ControlChip("${s}x", selected = speed == s) {
                             speed = s
