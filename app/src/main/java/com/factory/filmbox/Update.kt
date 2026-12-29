@@ -15,7 +15,7 @@ data class UpdateInfo(val version: String, val notes: String, val apkUrl: String
 
 /** 应用内更新：查 GitHub Releases 最新版，下载 APK 调起系统安装 */
 object AppUpdate {
-    const val CURRENT = "1.6"
+    const val CURRENT = "1.7"
     private const val API = "https://api.github.com/repos/lcys120/film-box/releases/latest"
     private const val LATEST_PAGE = "https://github.com/lcys120/film-box/releases/latest"
 

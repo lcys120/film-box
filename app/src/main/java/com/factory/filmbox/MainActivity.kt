@@ -140,10 +140,11 @@ class MainActivity : ComponentActivity() {
 sealed interface Screen {
     data object Home : Screen
     data object Live : Screen
+    data object LiveManage : Screen
     data object Mine : Screen
     data object Settings : Screen
     data object Import : Screen
-    data object ScanQr : Screen
+    data class ScanQr(val live: Boolean = false) : Screen
     data object PushReceive : Screen
     data class PushToTv(val url: String) : Screen
     data class SiteHome(val site: Site) : Screen
@@ -258,6 +259,11 @@ fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () 
 @Composable
 fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onTheme: (Boolean) -> Unit, onBigText: (Boolean) -> Unit) {
     val scope = rememberCoroutineScope()
+    val appContext = LocalContext.current
+    // 首次打开预置可选种子直播源（无种子包什么都不做）；已保存源覆盖升级保留
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { LiveSeed.ensure(appContext, store) }
+    }
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     var config by remember { mutableStateOf<BoxConfig?>(null) }
     var loading by remember { mutableStateOf(false) }
@@ -426,7 +432,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
     }
 
     BackHandler(enabled = screen !is Screen.Home && screen !is Screen.Play) {
-        screen = Screen.Home
+        screen = if (screen is Screen.LiveManage) Screen.Live else Screen.Home
     }
 
     if (screen !is Screen.Play) updateInfo?.let { info ->
@@ -454,7 +460,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
             ) {
                 Text("影视盒子", fontSize = if (isTv) 26.sp else 20.sp, fontWeight = FontWeight.Bold,
                     color = Color(0xFFF5B544))
-                Text(if (isTv) "TV版 v1.6" else "v1.6", fontSize = 12.sp,
+                Text(if (isTv) "TV版 v1.7" else "v1.7", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 Spacer(Modifier.height(12.dp))
                 val firstNavFocus = remember { FocusRequester() }
@@ -476,7 +482,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                 ) {
                     Text("影视盒子", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
                     Spacer(Modifier.width(8.dp))
-                    Text("v1.6", fontSize = 12.sp,
+                    Text("v1.7", fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
@@ -516,7 +522,19 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                         onVod = { site, vod -> screen = Screen.Detail(site, vod) },
                         onSwitchSource = { loadConfig(it) },
                         onClearConfig = { config = null; message = "源配置已删除，导入新的配置就能继续看。" })
-                    Screen.Live -> LiveScreen(isTv, config, store) { req -> screen = Screen.Play(req) }
+                    Screen.Live -> LiveScreen(isTv, config, store,
+                        onManage = { screen = Screen.LiveManage }
+                    ) { req -> screen = Screen.Play(req) }
+                    Screen.LiveManage -> LiveManageScreen(isTv, store, config,
+                        onBack = { screen = Screen.Live },
+                        onScan = { screen = Screen.ScanQr(live = true) },
+                        onUse = { entry ->
+                            if (store.liveEntries.none { it.url == entry.url })
+                                store.liveEntries = listOf(entry) + store.liveEntries
+                            store.activeLiveUrl = entry.url
+                            ScreenCache.live = null
+                            screen = Screen.Live
+                        })
                     Screen.Mine -> MineScreen(isTv, store, config,
                         onOpen = { site, vod -> screen = Screen.Detail(site, vod) },
                         onPlayHistory = { item ->
@@ -529,10 +547,11 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                         onLoadConfig = { loadConfig(it) },
                         onClearConfig = { config = null; message = "源配置已删除，导入新的配置就能继续看。" },
                         onPushReceive = { screen = Screen.PushReceive },
+                        onLiveManage = { screen = Screen.LiveManage },
                         config = config)
                     Screen.Import -> ImportScreen(isTv, store, warehouses,
                         onImport = { url, pending -> loadConfig(url, pendingEntries = pending) },
-                        onScan = { screen = Screen.ScanQr },
+                        onScan = { screen = Screen.ScanQr() },
                         onPushReceive = { screen = Screen.PushReceive },
                         onBack = { screen = Screen.Home })
                     Screen.PushReceive -> PushReceiveScreen(
@@ -540,14 +559,25 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                         onBack = { screen = Screen.Import })
                     is Screen.PushToTv -> PushToTvScreen(s.url, store,
                         onBack = { screen = Screen.Import })
-                    Screen.ScanQr -> ScanQrScreen(
+                    is Screen.ScanQr -> ScanQrScreen(
                         onResult = { value ->
-                            // 扫到电视的推送二维码就进推送页，普通配置二维码照常导入
-                            if (Regex("https?://[^/]+/\\?t=\\d+").containsMatchIn(value))
-                                screen = Screen.PushToTv(value)
-                            else loadConfig(value)
+                            when {
+                                // 直播源扫码：单条地址或整份清单都走直播导入（先检测）
+                                s.live -> {
+                                    screen = Screen.LiveManage
+                                    scope.launch {
+                                        message = runCatching {
+                                            importLiveText(appContext, store, value)
+                                        }.getOrElse { "直播源导入失败，未保存" }
+                                    }
+                                }
+                                // 扫到电视的推送二维码就进推送页，普通配置二维码照常导入
+                                Regex("https?://[^/]+/\\?t=\\d+").containsMatchIn(value) ->
+                                    screen = Screen.PushToTv(value)
+                                else -> loadConfig(value)
+                            }
                         },
-                        onBack = { screen = Screen.Import })
+                        onBack = { screen = if (s.live) Screen.LiveManage else Screen.Import })
                     is Screen.SiteHome -> SiteHomeScreen(isTv, s.site, config?.spider.orEmpty(),
                         onVod = { screen = Screen.Detail(s.site, it) },
                         onBack = { screen = Screen.Home })
@@ -1805,15 +1835,18 @@ fun playRequest(
 )
 
 @Composable
-fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store, onPlay: (PlayRequest) -> Unit) {
+fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
+               onManage: () -> Unit, onPlay: (PlayRequest) -> Unit) {
     val scope = rememberCoroutineScope()
-    val cachedLive = remember { ScreenCache.live?.takeIf { it.configUrl == (config?.url ?: "") } }
+    val context = LocalContext.current
+    var liveEntries by remember { mutableStateOf(store.liveEntries) }
+    var activeUrl by remember { mutableStateOf(store.activeLiveUrl) }
+    val cacheKey = (config?.url ?: "") + "|" + store.activeLiveUrl
+    val cachedLive = remember { ScreenCache.live?.takeIf { it.configUrl == cacheKey } }
     var channels by remember { mutableStateOf(cachedLive?.channels ?: emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var sourceName by remember { mutableStateOf(cachedLive?.sourceName ?: "") }
-    var manualUrl by remember { mutableStateOf("") }
-    var showManual by remember { mutableStateOf(false) }
     var group by remember { mutableStateOf(cachedLive?.group) }
     var programmes by remember { mutableStateOf(cachedLive?.programmes ?: emptyList()) }
     var channelKeyword by remember { mutableStateOf("") }
@@ -1821,7 +1854,8 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store, onPlay: (PlayReq
     val liveGridState = rememberLazyGridState(
         cachedLive?.scrollIndex ?: 0, cachedLive?.scrollOffset ?: 0)
     fun saveLiveCache() {
-        ScreenCache.live = ScreenCache.LiveState(config?.url ?: "", channels, group,
+        ScreenCache.live = ScreenCache.LiveState(
+            (config?.url ?: "") + "|" + store.activeLiveUrl, channels, group,
             sourceName, programmes, liveGridState.firstVisibleItemIndex,
             liveGridState.firstVisibleItemScrollOffset)
     }
@@ -1843,35 +1877,53 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store, onPlay: (PlayReq
         }
     }
 
-    fun loadLive(name: String, url: String, epg: String = "", silent: Boolean = false) {
+    fun loadLive(entry: LiveEntry, silent: Boolean = false) {
         if (!silent) loading = true
-        error = null; sourceName = name
+        error = null; sourceName = entry.name; activeUrl = entry.url
         scope.launch {
+            val start = System.currentTimeMillis()
             try {
-                val raw = withContext(Dispatchers.IO) { Http.get(url) }
-                val parsed = withContext(Dispatchers.Default) { LiveParser.parse(raw) }
+                val raw = withContext(Dispatchers.IO) { LiveProbe.fetchRaw(context, entry) }
+                val parsed = withContext(Dispatchers.Default) {
+                    LiveParser.parse(raw, entry.name, entry.url)
+                }
                 if (parsed.isEmpty()) {
-                    if (!silent) error = "没解析到频道，确认是 M3U/TXT 直播源地址"
+                    store.saveLiveHealth(entry.url, -1L)
+                    if (!silent) error = "「${entry.name}」没解析到频道，换一条直播源试试（右上管理里可切换/检测）"
                 } else {
                     channels = parsed
                     if (!silent) group = null
-                    store.liveUrls = (listOf(url) + store.liveUrls).distinct()
-                    saveLiveCache(); loadEpg(epg)
+                    store.activeLiveUrl = entry.url
+                    store.saveLiveHealth(entry.url, System.currentTimeMillis() - start)
+                    if (store.liveEntries.any { it.url == entry.url }) {
+                        store.liveEntries = store.liveEntries.map {
+                            if (it.url == entry.url) it.copy(channels = parsed.size) else it
+                        }
+                        liveEntries = store.liveEntries
+                    }
+                    if (!entry.isLocal)
+                        store.liveUrls = (listOf(entry.url) + store.liveUrls).distinct()
+                    saveLiveCache(); loadEpg(entry.epg)
                 }
             } catch (e: Exception) {
-                if (!silent || channels.isEmpty()) error = "直播源加载失败：${e.message ?: ""}"
+                store.saveLiveHealth(entry.url, -1L)
+                if (!silent || channels.isEmpty())
+                    error = "直播源「${entry.name}」加载失败：${e.message ?: ""}。点右上「直播源管理」换一条可用源"
             } finally { loading = false }
         }
     }
 
     LaunchedEffect(config?.url) {
-        val first = config?.lives?.firstOrNull()
+        liveEntries = store.liveEntries
+        val picked = liveEntries.firstOrNull { it.url == store.activeLiveUrl }
+            ?: liveEntries.firstOrNull()
+            ?: config?.lives?.firstOrNull()?.let { LiveEntry(it.name, it.url, it.epg) }
+            ?: store.liveUrls.firstOrNull()?.let { LiveEntry("我的直播源", it) }
         when {
-            // 返回直播页秒显缓存频道，后台静默刷新
-            cachedLive != null && channels.isNotEmpty() ->
-                first?.let { loadLive(it.name, it.url, it.epg, silent = true) }
-            first != null -> loadLive(first.name, first.url, first.epg)
-            else -> store.liveUrls.firstOrNull()?.let { loadLive("我的直播源", it) }
+            picked == null -> Unit
+            // 返回直播页秒显缓存频道，后台静默刷新同一条源
+            cachedLive != null && channels.isNotEmpty() -> loadLive(picked, silent = true)
+            else -> loadLive(picked)
         }
     }
 
@@ -1950,31 +2002,19 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store, onPlay: (PlayReq
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
             Spacer(Modifier.weight(1f))
-            Chip(if (showManual) "收起" else "添加直播源") { showManual = !showManual }
+            Chip("直播源管理") { onManage() }
         }
-        if (config != null && config.lives.isNotEmpty()) {
+        // 紧凑选源：保存的源 + 配置自带源，一行横滑点选切换
+        val configOnly = config?.lives.orEmpty()
+            .filter { live -> liveEntries.none { it.url == live.url } }
+            .map { LiveEntry(it.name, it.url, it.epg) }
+        val allSources = liveEntries + configOnly
+        if (allSources.isNotEmpty()) {
             LazyRow(Modifier.padding(top = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(config.lives) { live ->
-                    Chip(live.name, selected = sourceName == live.name) {
-                        loadLive(live.name, live.url, live.epg)
-                    }
+                items(allSources, key = { it.url }) { entry ->
+                    Chip(entry.name, selected = activeUrl == entry.url) { loadLive(entry) }
                 }
-            }
-        }
-        if (showManual) {
-            Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = manualUrl, onValueChange = { manualUrl = it },
-                    placeholder = { Text("粘贴 M3U/TXT 直播源地址", fontSize = 13.sp) },
-                    singleLine = true, shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier.weight(1f).height(48.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Button(onClick = {
-                    if (manualUrl.isNotBlank()) loadLive("手动直播源", manualUrl.trim())
-                }, modifier = Modifier.height(48.dp),
-                    shape = RoundedCornerShape(24.dp)) { Text("加载") }
             }
         }
         if (loading && channels.isEmpty()) {
@@ -2037,7 +2077,7 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store, onPlay: (PlayReq
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
         } else if (!loading) {
             Spacer(Modifier.height(12.dp))
-            Text("导入带直播的配置，或点「添加直播源」粘贴 M3U/TXT 地址。影视盒子不预置直播源。",
+            Text("还没有直播源。点右上「直播源管理」添加、扫码或批量导入（清单/播放列表都行）；配置自带直播源也会自动出现在这里。",
                 fontSize = 14.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
         }
     }
@@ -2125,7 +2165,8 @@ fun SettingsScreen(
     isTv: Boolean, store: Store, dark: Boolean, onTheme: (Boolean) -> Unit,
     bigText: Boolean, onBigText: (Boolean) -> Unit,
     onImport: () -> Unit, onLoadConfig: (String) -> Unit,
-    onClearConfig: () -> Unit, onPushReceive: () -> Unit, config: BoxConfig?
+    onClearConfig: () -> Unit, onPushReceive: () -> Unit,
+    onLiveManage: () -> Unit, config: BoxConfig?
 ) {
     var entries by remember { mutableStateOf(store.sourceEntries) }
     // 已删站点只保留成功过可恢复的，不成功的自动清理不占屏
@@ -2180,6 +2221,19 @@ fun SettingsScreen(
                 Text("配置全在这里配：导入、多仓切换、源删除、站点管理、推送二维码。成功才保存，失败不保存、不覆盖上次成功的。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+            }
+        }
+        item {
+            Column(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
+                Text("直播源管理", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                Text("已保存 ${store.liveEntries.size} 条直播源：多源切换、可用绿标、手动改名改地址、" +
+                    "扫码/批量粘贴/文件导入整份清单，导入先检测可用才保留。",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = onLiveManage) { Text("管理直播源") }
             }
         }
         notice?.let { item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) } }
@@ -2582,7 +2636,7 @@ fun SettingsScreen(
             }
         }
         item {
-            Text("影视盒子 v1.6 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
+            Text("影视盒子 v1.7 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
         }

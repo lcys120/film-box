@@ -35,6 +35,13 @@ data class Site(
 
 data class LiveSource(val name: String, val url: String, val epg: String = "")
 
+/** 用户自己保存的直播源。url 以 local: 开头表示整份播放列表存在本机文件里。 */
+data class LiveEntry(
+    val name: String, val url: String, val epg: String = "", val channels: Int = -1
+) {
+    val isLocal: Boolean get() = url.startsWith("local:")
+}
+
 data class BoxConfig(
     val url: String,
     val name: String,
@@ -552,10 +559,22 @@ object XmlCms {
 }
 
 object LiveParser {
-    fun parse(raw: String): List<Channel> {
+    fun parse(raw: String, fallbackName: String = "", fallbackUrl: String = ""): List<Channel> {
         val text = raw.trim().trimStart('﻿')
-        return if (text.startsWith("#EXTM3U") || text.contains("#EXTINF")) parseM3u(text)
-        else parseTxt(text)
+        val parsed = if (text.startsWith("#EXTM3U") || text.contains("#EXTINF")) parseM3u(text)
+            else parseTxt(text)
+        if (parsed.isNotEmpty()) return parsed
+        // 单条直播流地址（.m3u8 本身就是一个频道）
+        if (fallbackUrl.startsWith("http") &&
+            (text.contains("#EXT-X-") || fallbackUrl.contains(".m3u8")))
+            return listOf(Channel("直播", fallbackName.ifBlank { "直播频道" }, fallbackUrl))
+        return parsed
+    }
+
+    /** 整份文本本身就是播放列表（M3U/TXT 频道表），不是源地址清单 */
+    fun isPlaylist(text: String): Boolean {
+        val t = text.trim().trimStart('﻿')
+        return t.startsWith("#EXTM3U") || t.contains("#EXTINF") || t.contains("#genre#")
     }
 
     private fun parseM3u(text: String): List<Channel> {
@@ -640,6 +659,64 @@ class Store(context: Context) {
     var liveUrls: List<String>
         get() = prefs.getString("live_urls", "")!!.split("\n").filter { it.isNotBlank() }
         set(v) = prefs.edit().putString("live_urls", v.distinct().joinToString("\n")).apply()
+
+    // ---- 直播源管理（用户自备源，本机保存，覆盖升级不丢） ----
+    var liveEntries: List<LiveEntry>
+        get() {
+            val arr = readArray("live_entries")
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val u = o.optString("url").trim()
+                    if (u.isNotBlank()) add(LiveEntry(
+                        o.optString("name").ifBlank { "直播源${i + 1}" }, u,
+                        o.optString("epg").trim(), o.optInt("channels", -1)))
+                }
+            }
+        }
+        set(v) = writeArray("live_entries", JSONArray().apply {
+            v.distinctBy { it.url }.forEach { e -> put(JSONObject().apply {
+                put("name", e.name); put("url", e.url)
+                put("epg", e.epg); put("channels", e.channels)
+            }) }
+        })
+
+    var activeLiveUrl: String
+        get() = prefs.getString("active_live", "") ?: ""
+        set(v) = prefs.edit().putString("active_live", v).apply()
+
+    /** 可选种子是否已预置过。预置后用户删改不再重复覆盖。 */
+    var liveSeedDone: Boolean
+        get() = prefs.getBoolean("live_seed_done", false)
+        set(v) = prefs.edit().putBoolean("live_seed_done", v).apply()
+
+    fun liveHealth(): Map<String, Long> =
+        prefs.getString("live_health", "")!!.split("\n").filter { it.isNotBlank() }
+            .mapNotNull { line ->
+                val p = line.split("\t")
+                if (p.size >= 2) p[0] to (p[1].toLongOrNull() ?: -1L) else null
+            }.toMap()
+    fun saveLiveHealth(url: String, ms: Long) {
+        val others = prefs.getString("live_health", "")!!.split("\n")
+            .filter { it.isNotBlank() && !it.startsWith("$url\t") }
+        prefs.edit().putString("live_health",
+            (others + "$url\t$ms").joinToString("\n")).apply()
+    }
+    fun removeLiveHealth(urls: Set<String>) {
+        val keep = prefs.getString("live_health", "")!!.split("\n")
+            .filter { it.isNotBlank() && it.substringBefore("\t") !in urls }
+        prefs.edit().putString("live_health", keep.joinToString("\n")).apply()
+    }
+
+    /** 旧版只存了地址列表，迁移成带名字的直播源条目 */
+    fun migrateLiveUrls() {
+        if (liveEntries.isEmpty() && liveUrls.isNotEmpty()) {
+            liveEntries = liveUrls.mapIndexed { i, u ->
+                LiveEntry(if (i == 0) "我的直播源" else "我的直播源${i + 1}", u)
+            }
+            if (activeLiveUrl.isBlank()) activeLiveUrl = liveUrls.first()
+        }
+    }
 
     var themeDark: Boolean
         get() = prefs.getBoolean("theme_dark", true)
@@ -881,6 +958,94 @@ object EpgParser {
             current != null -> "正在播 ${current.title}"
             next != null -> "${fmt.format(java.util.Date(next.startMs))} ${next.title}"
             else -> ""
+        }
+    }
+}
+
+// ------------------------- 直播源清单 / 探测 / 种子 -------------------------
+
+/** 解析整份直播源清单：名称+地址一行一条（空格/逗号分隔均可）、纯地址行、
+ *  或带 lives 数组的 JSON 配置。整份播放列表不在这里处理，见 LiveParser.isPlaylist。 */
+object LiveListParser {
+    fun parse(text: String): List<LiveEntry> {
+        val t = text.trim().trimStart('﻿')
+        if (t.startsWith("{")) {
+            val fromJson = runCatching {
+                val json = JSONObject(ConfigParser.stripComments(t))
+                val arr = json.optJSONArray("lives") ?: JSONArray()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val u = o.optString("url").trim()
+                        if (u.startsWith("http")) add(LiveEntry(
+                            o.optString("name").ifBlank { "直播源${i + 1}" }, u,
+                            o.optString("epg").trim()))
+                    }
+                }
+            }.getOrDefault(emptyList())
+            if (fromJson.isNotEmpty()) return fromJson.distinctBy { it.url }
+        }
+        val out = mutableListOf<LiveEntry>()
+        for (rawLine in t.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isBlank() || line.startsWith("#")) continue
+            val m = Regex("""https?://\S+""").find(line) ?: continue
+            val url = m.value.trimEnd(',', '，', ';', '；', '"', '\'')
+            var name = line.substring(0, m.range.first).trim()
+                .trimEnd(',', '，', ':', '：', '|', '-').trim()
+                .replace(Regex("""^\d+[、.．)]\s*"""), "").trim()
+            if (name.isBlank())
+                name = runCatching { URL(url).host }.getOrDefault("直播源")
+            out.add(LiveEntry(name, url))
+        }
+        return out.distinctBy { it.url }
+    }
+}
+
+object LiveProbe {
+    /** 读取一个直播源的原始文本：网络地址走 HTTP，local: 读本机文件 */
+    fun fetchRaw(context: Context, entry: LiveEntry, timeoutMs: Int = 10000): String =
+        if (entry.isLocal) {
+            val f = java.io.File(context.filesDir, entry.url.removePrefix("local:"))
+            if (!f.exists()) throw IllegalStateException("本机播放列表文件不存在")
+            f.readText(Charsets.UTF_8)
+        } else Http.get(entry.url, timeoutMs)
+
+    /** 探测可用性：能拉取并解析出频道才算可用。返回 频道数 to 耗时ms，失败抛异常 */
+    fun probe(context: Context, entry: LiveEntry, timeoutMs: Int = 8000): Pair<Int, Long> {
+        val start = System.currentTimeMillis()
+        val raw = fetchRaw(context, entry, timeoutMs)
+        val channels = LiveParser.parse(raw, entry.name, entry.url)
+        if (channels.isEmpty()) throw IllegalStateException("没解析到频道")
+        return channels.size to (System.currentTimeMillis() - start)
+    }
+}
+
+/** 可选种子：构建时若 assets 里放了 live_seed.txt，首次打开自动预置到本机直播源。
+ *  公开构建不带种子文件，什么都不预置；预置只做一次，用户删改后不重复覆盖，
+ *  之后覆盖安装任何版本，已保存的直播源都保留在本机。 */
+object LiveSeed {
+    fun ensure(context: Context, store: Store) {
+        store.migrateLiveUrls()
+        if (store.liveSeedDone) return
+        val text = runCatching {
+            context.assets.open("live_seed.txt").bufferedReader(Charsets.UTF_8).readText()
+        }.getOrNull() ?: return // 无种子：不标记，带种子的包覆盖进来时再预置
+        runCatching {
+            val seeded: List<LiveEntry> = if (LiveParser.isPlaylist(text)) {
+                val count = LiveParser.parse(text).size
+                if (count == 0) return
+                val fileName = "live_seed_playlist.txt"
+                java.io.File(context.filesDir, fileName).writeText(text, Charsets.UTF_8)
+                listOf(LiveEntry("我的直播源", "local:$fileName", channels = count))
+            } else {
+                LiveListParser.parse(text)
+            }
+            if (seeded.isEmpty()) return
+            store.liveEntries = (seeded + store.liveEntries).distinctBy { it.url }
+            seeded.forEach { store.saveLiveHealth(it.url, 1L) }
+            store.activeLiveUrl = seeded.first().url
+            store.liveSeedDone = true
         }
     }
 }
