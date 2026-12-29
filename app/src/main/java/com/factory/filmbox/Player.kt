@@ -91,7 +91,9 @@ data class PlayRequest(
     val startPositionMs: Long = 0,
     val isLive: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
-    val onProgress: (episodeIndex: Int, positionMs: Long) -> Unit = { _, _ -> }
+    val onProgress: (episodeIndex: Int, positionMs: Long) -> Unit = { _, _ -> },
+    /** 自动连播/手动下一集时解析下一集地址（同线路）；null 表示地址已可直接播 */
+    val resolveEpisode: (suspend (Int) -> Pair<String, Map<String, String>>)? = null
 )
 
 /** 播放器实例跨页面复用：返回详情不释放、不丢缓冲，重进同一集直接续播 */
@@ -111,6 +113,10 @@ object PlayerHolder {
 fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -> Unit) {
     val context = LocalContext.current
     var index by remember { mutableIntStateOf(request.index.coerceIn(0, (request.episodes.size - 1).coerceAtLeast(0))) }
+    var episodesState by remember { mutableStateOf(request.episodes) }
+    var headersState by remember { mutableStateOf(request.headers) }
+    var autoNextCancelledFor by remember { mutableIntStateOf(-1) }
+    var resolvingNext by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(store.defaultSpeed) }
     var error by remember { mutableStateOf<String?>(null) }
     var showControls by remember { mutableStateOf(true) }
@@ -181,7 +187,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             .setBufferDurationsMs(
                 maxOf(store.bufferSeconds, 60) * 1000,
                 maxOf(store.bufferSeconds * 3, 180) * 1000,
-                2500, 5000
+                800, 1500
             )
             // 保留已播缓冲：回退/拖回已缓冲区间直接播，不重新加载
             .setBackBuffer(120_000, true)
@@ -217,21 +223,19 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     }
 
     fun playAt(i: Int, resumeMs: Long = 0, force: Boolean = false) {
-        if (request.episodes.isEmpty()) return
-        index = i.coerceIn(0, request.episodes.size - 1)
+        if (episodesState.isEmpty()) return
+        index = i.coerceIn(0, episodesState.size - 1)
         error = null
-        val url = request.episodes[index].second
+        val url = episodesState[index].second
         // 同一集/同一台且播放器还在：不重新解析、不重新 prepare，保留缓冲直接续播
         if (!force && url.isNotBlank() && url == PlayerHolder.url &&
             player.currentMediaItem != null &&
-            player.playbackState != Player.STATE_IDLE &&
-            player.playbackState != Player.STATE_ENDED
+            player.playbackState != Player.STATE_IDLE
         ) {
             retriedAlt = false
             player.setPlaybackSpeed(speed)
-            if (!request.isLive && resumeMs > 3000 &&
-                kotlin.math.abs(player.currentPosition - resumeMs) > 10_000
-            ) player.seekTo(resumeMs)
+            // 同集返回：不 seek 不重缓冲，画面立即恢复续播（无加载圈）
+            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
             player.playWhenReady = true
             playing = true
             return
@@ -247,7 +251,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         val u = java.net.URL(url)
                         put("Referer", "${u.protocol}://${u.host}/")
                     }
-                    putAll(request.headers)
+                    putAll(headersState)
                 })
         val lower = url.lowercase()
         val source = if (lower.contains(".m3u8") || lower.contains("/hls/") ||
@@ -263,6 +267,27 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         if (resumeMs > 3000 && !request.isLive) player.seekTo(resumeMs)
         player.playWhenReady = true
         playing = true
+    }
+
+    /** 下一集（同线路）：先解析地址再播，电视剧/短剧自动连播走这里 */
+    fun goNext() {
+        val next = index + 1
+        if (next >= episodesState.size || resolvingNext) return
+        val resolver = request.resolveEpisode
+        if (resolver == null) { playAt(next, force = true); return }
+        resolvingNext = true
+        scope.launch {
+            try {
+                val (url, headers) = resolver(next)
+                episodesState = episodesState.mapIndexed { i, e ->
+                    if (i == next) e.first to url else e }
+                headersState = headers
+                playAt(next, force = true)
+            } catch (e: Exception) {
+                error = "下一集解析失败：${e.message ?: "未知错误"}。返回换线路试试"
+                showControls = true
+            } finally { resolvingNext = false }
+        }
     }
 
     // 遥控器连续左右：先累积目标位置显示，停按 400ms 后只 seek 一次，不卡不跳
@@ -313,13 +338,13 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     return
                 }
                 // 无扩展名流常被误判：先换一种源类型重试一次，再提示换线路
-                val url = request.episodes.getOrNull(index)?.second.orEmpty()
+                val url = episodesState.getOrNull(index)?.second.orEmpty()
                 if (!retriedAlt && url.startsWith("http")) {
                     retriedAlt = true
                     val httpFactory = DefaultHttpDataSource.Factory()
                         .setUserAgent("Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
                         .setAllowCrossProtocolRedirects(true)
-                        .setDefaultRequestProperties(request.headers)
+                        .setDefaultRequestProperties(headersState)
                     val item = MediaItem.fromUri(url)
                     val alt = if (url.lowercase().contains(".m3u8"))
                         ProgressiveMediaSource.Factory(httpFactory).createMediaSource(item)
@@ -334,9 +359,10 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED && !request.isLive &&
-                    index < request.episodes.size - 1
+                    index < episodesState.size - 1 &&
+                    store.autoNext && autoNextCancelledFor != index
                 ) {
-                    playAt(index + 1)
+                    goNext()
                 }
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
@@ -446,7 +472,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         else false
                     }
                     Key.DirectionDown -> {
-                        if (request.isLive && index < request.episodes.size - 1) {
+                        if (request.isLive && index < episodesState.size - 1) {
                             playAt(index + 1); showControls = true; true
                         } else false
                     }
@@ -546,6 +572,34 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                 }
             }
         }
+        // 片尾自动连播提示：最后 10 秒倒计时，可取消（电视剧/短剧）
+        val remainMs = durationMs - positionMs
+        if (!request.isLive && store.autoNext && index < episodesState.size - 1 &&
+            autoNextCancelledFor != index && durationMs > 0 &&
+            remainMs in 1..10_000 && playing) {
+            Column(
+                Modifier.align(Alignment.BottomEnd).padding(16.dp)
+                    .clip(RoundedCornerShape(14.dp)).background(Color(0xCC000000))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("${(remainMs / 1000).coerceAtLeast(1)} 秒后自动播放下一集",
+                    color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(episodesState.getOrNull(index + 1)?.first ?: "",
+                    color = Color(0xFFF5B544), fontSize = 13.sp)
+                Row(Modifier.padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ControlChip("立即播放") { goNext() }
+                    ControlChip("取消连播") { autoNextCancelledFor = index }
+                }
+            }
+        }
+        if (resolvingNext) {
+            Box(Modifier.align(Alignment.Center).clip(RoundedCornerShape(14.dp))
+                .background(Color(0xCC000000)).padding(horizontal = 20.dp, vertical = 12.dp)) {
+                Text("正在打开下一集…", color = Color.White, fontSize = 15.sp)
+            }
+        }
         if (error != null) {
             Column(
                 Modifier.align(Alignment.Center).padding(24.dp),
@@ -554,7 +608,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                 Text(error!!, color = Color.White, fontSize = 16.sp)
                 Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     ControlChip("重试") { playAt(index, positionMs, force = true) }
-                    if (index < request.episodes.size - 1) ControlChip("下一集/台") { playAt(index + 1) }
+                    if (index < episodesState.size - 1) ControlChip("下一集/台") {
+                        if (request.isLive) playAt(index + 1) else goNext() }
                     ControlChip("返回") { onBack() }
                 }
             }
@@ -570,7 +625,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
                 Text(
-                    "${request.title} · ${request.episodes.getOrNull(index)?.first ?: ""}",
+                    "${request.title} · ${episodesState.getOrNull(index)?.first ?: ""}",
                     color = Color.White, fontSize = if (isTv) 20.sp else 16.sp,
                     fontWeight = FontWeight.Bold, maxLines = 1
                 )
@@ -654,8 +709,9 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         ControlChip("+15秒") { seekBy(15000) }
                     }
                     if (index > 0) ControlChip(if (request.isLive) "上一台" else "上一集") { playAt(index - 1) }
-                    if (index < request.episodes.size - 1)
-                        ControlChip(if (request.isLive) "下一台" else "下一集") { playAt(index + 1) }
+                    if (index < episodesState.size - 1)
+                        ControlChip(if (request.isLive) "下一台" else "下一集") {
+                            if (request.isLive) playAt(index + 1) else goNext() }
                     listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
                         ControlChip("${s}x", selected = speed == s) {
                             speed = s
@@ -774,7 +830,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         castMsg?.let { Text(it, color = Color.White, fontSize = 14.sp) }
                         castDevices.forEach { dev ->
                             ControlChip(dev.name) {
-                                val url = request.episodes.getOrNull(index)?.second.orEmpty()
+                                val url = episodesState.getOrNull(index)?.second.orEmpty()
                                 if (!url.startsWith("http")) {
                                     castMsg = "当前地址不能直接投屏，请先在本机播放成功再投。"
                                 } else {

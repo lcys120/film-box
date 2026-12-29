@@ -91,7 +91,7 @@ object DlnaCast {
     private fun httpGet(url: String): String? = runCatching {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 4000; conn.readTimeout = 4000
-        conn.setRequestProperty("User-Agent", "FilmBox/1.4 DLNA")
+        conn.setRequestProperty("User-Agent", "FilmBox/1.5 DLNA")
         if (conn.responseCode !in 200..299) return null
         BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
     }.getOrNull()

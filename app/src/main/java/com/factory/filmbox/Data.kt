@@ -622,6 +622,13 @@ class Store(context: Context) {
             }
         ).apply()
 
+    var liveFavorites: Set<String>
+        get() = prefs.getString("live_favorites", "")!!.split("\n").filter { it.isNotBlank() }.toSet()
+        set(v) = prefs.edit().putString("live_favorites", v.joinToString("\n")).apply()
+    var lastLive: String
+        get() = prefs.getString("last_live", "") ?: ""
+        set(v) = prefs.edit().putString("last_live", v).apply()
+
     var liveUrls: List<String>
         get() = prefs.getString("live_urls", "")!!.split("\n").filter { it.isNotBlank() }
         set(v) = prefs.edit().putString("live_urls", v.distinct().joinToString("\n")).apply()
@@ -645,6 +652,10 @@ class Store(context: Context) {
     var autoUpdate: Boolean
         get() = prefs.getBoolean("auto_update", true)
         set(v) = prefs.edit().putBoolean("auto_update", v).apply()
+
+    var autoNext: Boolean
+        get() = prefs.getBoolean("auto_next", true)
+        set(v) = prefs.edit().putBoolean("auto_next", v).apply()
 
     var bufferSeconds: Int
         get() = prefs.getInt("buffer_s", 30)
@@ -713,19 +724,21 @@ class Store(context: Context) {
         prefs.getString("hidden_sites", "")!!.split("\n").filter { it.isNotBlank() }
             .mapNotNull { line ->
                 val p = line.split("\t")
-                if (p.size >= 3) HiddenSite(p[0], p[1], p[2]) else null
+                if (p.size >= 3) HiddenSite(p[0], p[1], p[2], p.getOrNull(3) == "1") else null
             }
     fun hiddenSiteKeys(configUrl: String): Set<String> =
         hiddenSites().filter { it.configUrl == configUrl }.map { it.siteKey }.toSet()
     private fun saveHidden(list: List<HiddenSite>) = prefs.edit().putString(
         "hidden_sites",
         list.distinctBy { it.configUrl + "|" + it.siteKey }
-            .joinToString("\n") { "${it.configUrl}\t${it.siteKey}\t${it.siteName}" }
+            .joinToString("\n") { "${it.configUrl}\t${it.siteKey}\t${it.siteName}\t${if (it.wasOk) 1 else 0}" }
     ).apply()
-    fun hideSite(configUrl: String, siteKey: String, siteName: String) =
-        saveHidden(hiddenSites() + HiddenSite(configUrl, siteKey, siteName))
-    fun hideSites(configUrl: String, sites: List<Pair<String, String>>) =
-        saveHidden(hiddenSites() + sites.map { HiddenSite(configUrl, it.first, it.second) })
+    fun hideSite(configUrl: String, siteKey: String, siteName: String, wasOk: Boolean = false) =
+        saveHidden(hiddenSites() + HiddenSite(configUrl, siteKey, siteName, wasOk))
+    fun hideSites(configUrl: String, sites: List<Triple<String, String, Boolean>>) =
+        saveHidden(hiddenSites() + sites.map { HiddenSite(configUrl, it.first, it.second, it.third) })
+    /** 只保留成功过可恢复的已删站点，不成功的直接清理不占屏 */
+    fun pruneHiddenSites(keep: (HiddenSite) -> Boolean) = saveHidden(hiddenSites().filter(keep))
     fun restoreSite(configUrl: String, siteKey: String) =
         saveHidden(hiddenSites().filterNot { it.configUrl == configUrl && it.siteKey == siteKey })
     fun restoreAllSites() = saveHidden(emptyList())
@@ -772,7 +785,7 @@ class Store(context: Context) {
 
 data class SourceEntry(val name: String, val url: String, val multi: Boolean)
 
-data class HiddenSite(val configUrl: String, val siteKey: String, val siteName: String)
+data class HiddenSite(val configUrl: String, val siteKey: String, val siteName: String, val wasOk: Boolean = false)
 
 /** Parse a pasted/file source list: "名称 URL" per line, section headers
  *  containing 多仓 mark following entries as multi-warehouse. */

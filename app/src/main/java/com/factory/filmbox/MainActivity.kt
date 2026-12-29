@@ -42,6 +42,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -66,6 +68,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -99,7 +102,10 @@ import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -108,7 +114,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.io.File
 import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class FilmBoxApp : Application() {
@@ -147,11 +156,11 @@ fun isShortDramaCat(name: String): Boolean =
 fun posterMinDp(isTv: Boolean): androidx.compose.ui.unit.Dp {
     val cfg = LocalConfiguration.current
     return when {
-        isTv -> 150.dp
-        cfg.screenWidthDp >= 840 -> 140.dp
-        cfg.screenWidthDp >= 600 -> 124.dp
-        cfg.orientation == Configuration.ORIENTATION_LANDSCAPE -> 96.dp
-        else -> 108.dp
+        isTv -> 138.dp
+        cfg.screenWidthDp >= 840 -> 124.dp
+        cfg.screenWidthDp >= 600 -> 108.dp
+        cfg.orientation == Configuration.ORIENTATION_LANDSCAPE -> 88.dp
+        else -> 96.dp
     }
 }
 
@@ -422,7 +431,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
             ) {
                 Text("影视盒子", fontSize = if (isTv) 26.sp else 20.sp, fontWeight = FontWeight.Bold,
                     color = Color(0xFFF5B544))
-                Text(if (isTv) "TV版 v1.4" else "v1.3", fontSize = 12.sp,
+                Text(if (isTv) "TV版 v1.5" else "v1.5", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 Spacer(Modifier.height(12.dp))
                 val firstNavFocus = remember { FocusRequester() }
@@ -444,7 +453,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                 ) {
                     Text("影视盒子", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
                     Spacer(Modifier.width(8.dp))
-                    Text("v1.4", fontSize = 12.sp,
+                    Text("v1.5", fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
@@ -589,67 +598,162 @@ fun Chip(text: String, selected: Boolean = false, onClick: () -> Unit) {
             .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f), RoundedCornerShape(20.dp))
             .onFocusChanged { focused = it.isFocused }
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        Text(text, fontSize = 14.sp, maxLines = 1,
+        Text(text, fontSize = 13.sp, maxLines = 1,
             color = if (focused || selected) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface)
     }
 }
 
-@Composable
-fun Poster(url: String, modifier: Modifier = Modifier) {
-    var bitmap by remember(url) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(url) {
-        val clean = CmsApi.normalizeUrl(url)
-        if (clean.startsWith("http")) {
-            bitmap = withContext(Dispatchers.IO) {
-                // 防盗链：带完整 UA + 图片域名 Referer；失败换 http/https 重试，跨协议重定向手动跟
-                val candidates = listOf(clean,
-                    if (clean.startsWith("https://")) "http://" + clean.removePrefix("https://")
-                    else "https://" + clean.removePrefix("http://")).distinct()
-                var bmp: android.graphics.Bitmap? = null
-                for (cand in candidates) {
-                    var current = cand
-                    repeat(4) {
-                        if (bmp != null) return@repeat
-                        runCatching {
-                            val conn = URL(current).openConnection()
-                                as java.net.HttpURLConnection
-                            conn.connectTimeout = 8000; conn.readTimeout = 8000
-                            conn.instanceFollowRedirects = false
-                            conn.setRequestProperty("User-Agent",
-                                "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
-                            runCatching {
-                                val u = URL(current)
-                                conn.setRequestProperty("Referer", "${u.protocol}://${u.host}/")
-                            }
-                            val code = conn.responseCode
-                            if (code in 301..308) {
-                                val loc = conn.getHeaderField("Location")
-                                conn.disconnect()
-                                if (!loc.isNullOrBlank())
-                                    current = URL(URL(current), loc).toString()
-                            } else if (code in 200..299) {
-                                bmp = conn.inputStream.use {
-                                    BitmapFactory.decodeStream(it)
-                                }
-                                conn.disconnect()
-                            } else conn.disconnect()
+/** 海报缓存：内存 LRU + 磁盘缓存 + 并发限流 + 同图去重 + 缩略图解码 + 失败换协议重试。
+ *  返回首页/详情时命中缓存秒显，不再一片空白慢慢加载。 */
+object PosterCache {
+    private val mem = object : android.util.LruCache<String, android.graphics.Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceIn(8 * 1024, 64 * 1024)) {
+        override fun sizeOf(key: String, value: android.graphics.Bitmap) = value.byteCount / 1024
+    }
+    private val inflight = ConcurrentHashMap<String, CompletableDeferred<android.graphics.Bitmap?>>()
+    private val gate = Semaphore(6)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var cacheDir: File? = null
+
+    fun init(context: Context) {
+        if (cacheDir == null) cacheDir = File(context.cacheDir, "posters").apply { mkdirs() }
+    }
+    fun peek(url: String): android.graphics.Bitmap? = mem.get(CmsApi.normalizeUrl(url))
+
+    private fun diskFile(url: String): File? {
+        val dir = cacheDir ?: return null
+        val hash = MessageDigest.getInstance("MD5").digest(url.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        return File(dir, hash)
+    }
+    private fun decodeSampled(bytes: ByteArray): android.graphics.Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= 360 && bounds.outHeight / (sample * 2) >= 480) sample *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+    private fun fetch(url: String): ByteArray? {
+        val candidates = listOf(url,
+            if (url.startsWith("https://")) "http://" + url.removePrefix("https://")
+            else "https://" + url.removePrefix("http://")).distinct()
+        for (cand in candidates) {
+            var current = cand
+            repeat(4) {
+                val bytes = runCatching {
+                    val conn = URL(current).openConnection() as java.net.HttpURLConnection
+                    conn.connectTimeout = 5000; conn.readTimeout = 6000
+                    conn.instanceFollowRedirects = false
+                    conn.setRequestProperty("User-Agent",
+                        "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
+                    conn.setRequestProperty("Accept", "image/*,*/*;q=0.8")
+                    runCatching { val u = URL(current)
+                        conn.setRequestProperty("Referer", "${u.protocol}://${u.host}/") }
+                    val code = conn.responseCode
+                    when {
+                        code in 301..308 -> {
+                            val loc = conn.getHeaderField("Location"); conn.disconnect()
+                            if (!loc.isNullOrBlank()) current = URL(URL(current), loc).toString()
+                            null
                         }
+                        code in 200..299 -> conn.inputStream.use { it.readBytes() }
+                            .also { conn.disconnect() }
+                        else -> { conn.disconnect(); null }
                     }
-                    if (bmp != null) break
-                }
-                bmp
+                }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) return bytes
+                if (current == cand) return@repeat
             }
         }
+        return null
     }
-    Box(modifier.background(MaterialTheme.colorScheme.surface), contentAlignment = Alignment.Center) {
+    suspend fun load(context: Context, rawUrl: String): android.graphics.Bitmap? {
+        init(context)
+        val url = CmsApi.normalizeUrl(rawUrl)
+        if (!url.startsWith("http")) return null
+        mem.get(url)?.let { return it }
+        val deferred = CompletableDeferred<android.graphics.Bitmap?>()
+        val existing = inflight.putIfAbsent(url, deferred)
+        if (existing != null) return existing.await()
+        try {
+            val bmp = withContext(Dispatchers.IO) {
+                gate.withPermit {
+                    mem.get(url)?.let { return@withPermit it }
+                    val file = diskFile(url)
+                    val cached = file?.takeIf { it.exists() && it.length() > 0 }
+                        ?.let { runCatching { decodeSampled(it.readBytes()) }.getOrNull() }
+                    if (cached != null) { mem.put(url, cached); return@withPermit cached }
+                    var bytes = fetch(url)
+                    if (bytes == null) bytes = fetch(url) // 失败自动重试一次
+                    val decoded = bytes?.let { decodeSampled(it) }
+                    if (decoded != null && bytes != null) {
+                        mem.put(url, decoded)
+                        runCatching { file?.writeBytes(bytes) }
+                        // 磁盘缓存封顶约 120MB，超了删最旧
+                        runCatching {
+                            val files = cacheDir?.listFiles()?.sortedBy { it.lastModified() } ?: emptyList()
+                            var total = files.sumOf { it.length() }
+                            for (f in files) { if (total <= 120L * 1024 * 1024) break
+                                total -= f.length(); f.delete() }
+                        }
+                    }
+                    decoded
+                }
+            }
+            deferred.complete(bmp); return bmp
+        } catch (e: Exception) {
+            deferred.complete(null); return null
+        } finally { inflight.remove(url) }
+    }
+    fun preload(context: Context, urls: List<String>) {
+        urls.filter { it.isNotBlank() }.distinct().take(30).forEach { u ->
+            if (peek(u) == null) scope.launch { load(context, u) }
+        }
+    }
+}
+
+/** 页面状态缓存：返回首页/搜索/直播/站点页秒显上次内容，不重新加载转圈 */
+object ScreenCache {
+    data class HomeState(val configUrl: String, val siteKey: String, val cats: List<Category>,
+        val vods: List<Vod>, val cat: String?, val keyword: String,
+        val filterType: String?, val filterYear: String?, val filterRegion: String?,
+        val scrollIndex: Int, val scrollOffset: Int, val at: Long)
+    var home: HomeState? = null
+    data class SearchState(val results: List<Pair<Site, Vod>>, val failed: Int,
+        val scrollIndex: Int, val scrollOffset: Int)
+    val search = mutableMapOf<String, SearchState>()
+    data class LiveState(val configUrl: String, val channels: List<Channel>,
+        val group: String?, val sourceName: String, val programmes: List<Programme>,
+        val scrollIndex: Int, val scrollOffset: Int)
+    var live: LiveState? = null
+    data class SiteState(val cats: List<Category>, val vods: List<Vod>,
+        val selected: String?, val page: Int)
+    val siteHome = mutableMapOf<String, SiteState>()
+    val detailLine = mutableMapOf<String, Int>()
+}
+
+@Composable
+fun Poster(url: String, modifier: Modifier = Modifier, title: String = "") {
+    val context = LocalContext.current
+    var bitmap by remember(url) { mutableStateOf(PosterCache.peek(url)) }
+    LaunchedEffect(url) {
+        if (bitmap == null) bitmap = PosterCache.load(context, url)
+    }
+    Box(modifier.background(Brush.verticalGradient(listOf(
+            MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.background))),
+        contentAlignment = Alignment.Center) {
         val bmp = bitmap
         if (bmp != null) {
             Image(bmp.asImageBitmap(), contentDescription = null,
                 modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         } else {
-            Text("影视", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f), fontSize = 18.sp)
+            Text(title.ifBlank { "影视" }, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(8.dp))
         }
     }
 }
@@ -689,7 +793,7 @@ fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
             .padding(4.dp)
     ) {
         Box {
-            Poster(vod.pic, Modifier.fillMaxWidth().aspectRatio(0.72f).clip(RoundedCornerShape(10.dp)))
+            Poster(vod.pic, Modifier.fillMaxWidth().aspectRatio(0.72f).clip(RoundedCornerShape(10.dp)), vod.name)
             if (vod.remarks.isNotBlank()) {
                 Text(
                     vod.remarks, fontSize = 11.sp, color = Color.White, maxLines = 1,
@@ -743,7 +847,15 @@ fun HomeScreen(
     var notice by remember { mutableStateOf<String?>(null) }
     var showSources by remember { mutableStateOf(false) }
     var showSites by remember { mutableStateOf(false) }
-    var keyword by remember { mutableStateOf("") }
+    val cachedHome = remember { ScreenCache.home?.takeIf { it.configUrl == (config?.url ?: "") } }
+    var keyword by remember { mutableStateOf(cachedHome?.keyword ?: "") }
+    var showFilters by remember { mutableStateOf(false) }
+    val homeListState = rememberLazyListState(
+        cachedHome?.scrollIndex ?: 0, cachedHome?.scrollOffset ?: 0)
+    LaunchedEffect(homeListState) {
+        snapshotFlow { homeListState.firstVisibleItemIndex to homeListState.firstVisibleItemScrollOffset }
+            .collect { (i, o) -> ScreenCache.home = ScreenCache.home?.copy(scrollIndex = i, scrollOffset = o) }
+    }
     val history = remember { store.history() }
     val scope = rememberCoroutineScope()
     var health by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
@@ -776,20 +888,30 @@ fun HomeScreen(
     // 首页直接出内容：当前站点（上次用的优先）的分类 + 海报墙
     var currentSite by remember(config?.url, hiddenKeys) {
         mutableStateOf(
-            sortedSites.firstOrNull { it.key == store.lastSiteKey } ?: sortedSites.firstOrNull()
+            sortedSites.firstOrNull { it.key == cachedHome?.siteKey }
+                ?: sortedSites.firstOrNull { it.key == store.lastSiteKey }
+                ?: sortedSites.firstOrNull()
         )
     }
-    var homeCats by remember { mutableStateOf<List<Category>>(emptyList()) }
-    var homeVods by remember { mutableStateOf<List<Vod>>(emptyList()) }
-    var homeCat by remember { mutableStateOf<String?>(null) }
+    var homeCats by remember { mutableStateOf(cachedHome?.cats ?: emptyList()) }
+    var homeVods by remember { mutableStateOf(cachedHome?.vods ?: emptyList()) }
+    var homeCat by remember { mutableStateOf(cachedHome?.cat) }
     var homeLoading by remember { mutableStateOf(false) }
-    var filterType by remember { mutableStateOf<String?>(null) }
-    var filterYear by remember { mutableStateOf<String?>(null) }
-    var filterRegion by remember { mutableStateOf<String?>(null) }
+    var filterType by remember { mutableStateOf(cachedHome?.filterType) }
+    var filterYear by remember { mutableStateOf(cachedHome?.filterYear) }
+    var filterRegion by remember { mutableStateOf(cachedHome?.filterRegion) }
+    fun saveHomeCache() {
+        val site = currentSite ?: return
+        ScreenCache.home = ScreenCache.HomeState(config?.url ?: "", site.key, homeCats,
+            homeVods, homeCat, keyword, filterType, filterYear, filterRegion,
+            homeListState.firstVisibleItemIndex, homeListState.firstVisibleItemScrollOffset,
+            System.currentTimeMillis())
+    }
     var homeError by remember { mutableStateOf<String?>(null) }
-    fun loadHomeContent(site: Site, autoTry: Int = 0) {
+    fun loadHomeContent(site: Site, autoTry: Int = 0, silent: Boolean = false) {
         currentSite = site
-        homeLoading = true; homeError = null; homeCat = null
+        if (!silent) { homeLoading = true; homeCat = null }
+        homeError = null
         scope.launch {
             try {
                 val (cats, list) = withContext(Dispatchers.IO) {
@@ -817,7 +939,8 @@ fun HomeScreen(
                         loadHomeContent(next, autoTry + 1); return@launch
                     }
                 }
-                homeVods = vods; homeLoading = false
+                if (vods.isNotEmpty() || !silent) homeVods = vods
+                homeLoading = false; saveHomeCache()
                 if (vods.isNotEmpty()) {
                     store.lastSiteKey = site.key
                     config?.let { store.saveSiteHealth(it.url, site.key, 1L) }
@@ -832,7 +955,11 @@ fun HomeScreen(
                     }
                 }
                 config?.let { store.saveSiteHealth(it.url, site.key, -1L) }
-                homeError = e.message ?: "加载失败"; homeVods = emptyList()
+                // 后台静默刷新失败：保留缓存内容，不报错不清屏
+                if (!silent || homeVods.isEmpty()) {
+                    homeError = e.message ?: "加载失败"
+                    if (!silent) homeVods = emptyList()
+                }
                 homeLoading = false
             }
         }
@@ -846,40 +973,54 @@ fun HomeScreen(
                     CmsApi.category(site, cat.id, 1, config?.spider.orEmpty())
                 }
             } catch (e: Exception) { homeError = e.message ?: "加载失败" }
-            finally { homeLoading = false }
+            finally { homeLoading = false; saveHomeCache() }
         }
     }
+    val homeContext = LocalContext.current
+    LaunchedEffect(homeVods) { PosterCache.preload(homeContext, homeVods.map { it.pic }) }
     LaunchedEffect(config?.url, hiddenKeys) {
-        val site = sortedSites.firstOrNull { it.key == store.lastSiteKey }
+        val site = sortedSites.firstOrNull { it.key == cachedHome?.siteKey }
+            ?: sortedSites.firstOrNull { it.key == store.lastSiteKey }
             ?: sortedSites.firstOrNull()
-        if (site != null && site.key != currentSite?.key || homeVods.isEmpty() && site != null)
-            loadHomeContent(site)
+        when {
+            site == null -> Unit
+            // 有缓存：秒显上次内容，后台静默刷新，不转圈不清屏
+            cachedHome != null && homeVods.isNotEmpty() && site.key == cachedHome.siteKey -> {
+                if (homeCat == null && System.currentTimeMillis() - cachedHome.at > 5 * 60_000)
+                    loadHomeContent(site, silent = true)
+            }
+            else -> loadHomeContent(site)
+        }
     }
     LazyColumn(
-        Modifier.fillMaxSize()
+        state = homeListState,
+        modifier = Modifier.fillMaxSize()
             .background(Brush.verticalGradient(listOf(
                 MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
                 MaterialTheme.colorScheme.background,
                 MaterialTheme.colorScheme.background)))
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
-                    value = keyword, onValueChange = { keyword = it },
-                    placeholder = { Text("搜索电影 / 电视剧 / 短剧（跨站点）") },
-                    singleLine = true, modifier = Modifier.weight(1f),
+                    value = keyword, onValueChange = { keyword = it; saveHomeCache() },
+                    placeholder = { Text("搜电影 / 电视剧 / 短剧", fontSize = 14.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    shape = RoundedCornerShape(24.dp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = {
                         if (keyword.isNotBlank()) onSearch(keyword.trim())
                         else notice = "先输入片名再搜索"
                     })
                 )
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(8.dp))
                 Button(onClick = {
                     if (keyword.isNotBlank()) onSearch(keyword.trim())
                     else notice = "先输入片名再搜索"
-                }) { Text("搜索电影") }
+                }, modifier = Modifier.height(48.dp),
+                    shape = RoundedCornerShape(24.dp)) { Text("搜索") }
             }
         }
         notice?.let { item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) } }
@@ -901,41 +1042,18 @@ fun HomeScreen(
                     Button(onClick = onImport) { Text("导入配置") }
                 }
             }
-        } else {
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("当前配置：${config.name} · 站点：${currentSite?.name ?: "未选"}",
-                        Modifier.weight(1f), fontSize = 13.sp, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
-                    TextButton(onClick = onImport) { Text("去设置配") }
-                }
-            }
         }
         if (config != null && currentSite != null) {
             item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(currentSite!!.name, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.width(10.dp))
-                    Chip("打开站点页") { onSite(currentSite!!) }
-                    Spacer(Modifier.width(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(currentSite!!.name, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false))
+                    Chip("站点页") { onSite(currentSite!!) }
                     Chip("刷新") { loadHomeContent(currentSite!!) }
-                    Spacer(Modifier.width(8.dp))
-                    Chip("删除本站点") { pendingSite = currentSite }
-                }
-            }
-            val shortCat = homeCats.firstOrNull { isShortDramaCat(it.name) }
-            if (shortCat != null) {
-                item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Chip("▶ 短剧", selected = homeCat == shortCat.id) {
-                            loadHomeCategory(shortCat)
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text("当前站点有短剧分类，点开选集竖屏看",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
-                    }
+                    Chip("删站点") { pendingSite = currentSite }
+                    Chip("设置配") { onImport() }
                 }
             }
             if (homeCats.isNotEmpty()) {
@@ -949,9 +1067,39 @@ fun HomeScreen(
                     }
                 }
             }
+        if (history.isNotEmpty()) {
+            item { SectionTitle("继续观看", "接着上次进度看") }
+            item {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(history.take(20)) { item ->
+                        Column(Modifier.width(if (isTv) 150.dp else 110.dp)
+                            .clickable { onHistoryPlay(item) }) {
+                            Poster(item.pic, Modifier.fillMaxWidth().aspectRatio(0.72f)
+                                .clip(RoundedCornerShape(8.dp)))
+                            Text(item.vodName, fontSize = 13.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                            Text("${item.episodeName} · ${fmtTime(item.positionMs)}", fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
+                        }
+                    }
+                }
+            }
+        }
             if (homeVods.isNotEmpty()) {
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val summary = listOfNotNull(filterType?.plus("片"), filterYear, filterRegion)
+                                .joinToString(" · ")
+                            Chip((if (showFilters) "筛选 ▴" else "筛选 ▾") +
+                                if (summary.isNotBlank()) "：$summary" else "",
+                                selected = summary.isNotBlank()) { showFilters = !showFilters }
+                            if (summary.isNotBlank()) Chip("清除") {
+                                filterType = null; filterYear = null; filterRegion = null; saveHomeCache()
+                            }
+                        }
+                        if (showFilters) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             item { Chip("类型：全部", selected = filterType == null) { filterType = null } }
                             items(listOf("动作", "战争", "动画", "喜剧", "爱情", "科幻", "悬疑", "剧情", "犯罪", "纪录")) { t ->
@@ -967,7 +1115,7 @@ fun HomeScreen(
                             item { Chip("年份：全部", selected = filterYear == null) { filterYear = null } }
                             items(listOf("2026", "2025", "2024", "2023", "2022", "2021", "2020", "2019", "更早")) { y ->
                                 Chip(y, selected = filterYear == y) {
-                                    filterYear = if (filterYear == y) null else y
+                                    filterYear = if (filterYear == y) null else y; showFilters = false; saveHomeCache()
                                 }
                             }
                         }
@@ -975,19 +1123,10 @@ fun HomeScreen(
                             item { Chip("地区：全部", selected = filterRegion == null) { filterRegion = null } }
                             items(listOf("中国", "大陆", "香港", "台湾", "美国", "韩国", "日本", "印度", "英国", "法国", "泰国")) { r ->
                                 Chip(r, selected = filterRegion == r) {
-                                    filterRegion = if (filterRegion == r) null else r
+                                    filterRegion = if (filterRegion == r) null else r; showFilters = false; saveHomeCache()
                                 }
                             }
                         }
-                        if (filterType != null || filterYear != null || filterRegion != null) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("筛选：${listOfNotNull(filterType?.plus("片"), filterYear, filterRegion).joinToString(" · ")}（年份/地区为当前已加载内容本地筛选）",
-                                    fontSize = 12.sp, modifier = Modifier.weight(1f),
-                                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
-                                Chip("清除筛选") {
-                                    filterType = null; filterYear = null; filterRegion = null
-                                }
-                            }
                         }
                     }
                 }
@@ -1034,16 +1173,16 @@ fun HomeScreen(
                         item {
                             Box(
                                 Modifier.fillMaxWidth()
-                                    .height(if (isTv) 300.dp else 210.dp)
+                                    .height(if (isTv) 260.dp else 150.dp)
                                     .shadow(14.dp, RoundedCornerShape(18.dp))
                                     .clip(RoundedCornerShape(18.dp))
                                     .clickable { onVod(currentSite!!, hero) }
                             ) {
-                                Poster(hero.pic, Modifier.fillMaxSize())
+                                Poster(hero.pic, Modifier.fillMaxSize(), hero.name)
                                 Box(Modifier.fillMaxSize().background(
                                     Brush.verticalGradient(listOf(
                                         Color.Transparent, Color(0xE6000000)))))
-                                Column(Modifier.align(Alignment.BottomStart).padding(18.dp)) {
+                                Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
                                     Text("今日推荐", fontSize = 12.sp, fontWeight = FontWeight.Bold,
                                         color = Color(0xFFF5B544))
                                     Text(hero.name, fontSize = if (isTv) 32.sp else 24.sp,
@@ -1082,31 +1221,13 @@ fun HomeScreen(
                     item {
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(posterMinDp(isTv)),
-                            modifier = Modifier.height(if (isTv) 560.dp else 520.dp),
+                            modifier = Modifier.height(if (isTv) 640.dp else 720.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             items(shownVods, key = { it.id + it.name }) { vod ->
                                 VodCard(vod, isTv) { onVod(currentSite!!, vod) }
                             }
-                        }
-                    }
-                }
-            }
-        }
-        if (history.isNotEmpty()) {
-            item { SectionTitle("继续观看", "接着上次进度看") }
-            item {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(history.take(20)) { item ->
-                        Column(Modifier.width(if (isTv) 150.dp else 110.dp)
-                            .clickable { onHistoryPlay(item) }) {
-                            Poster(item.pic, Modifier.fillMaxWidth().aspectRatio(0.72f)
-                                .clip(RoundedCornerShape(8.dp)))
-                            Text(item.vodName, fontSize = 13.sp, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
-                            Text("${item.episodeName} · ${fmtTime(item.positionMs)}", fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
                         }
                     }
                 }
@@ -1136,7 +1257,7 @@ fun HomeScreen(
         ConfirmDialog("删除站点？",
             "确定删除站点「${site.name}」吗？删后首页、搜索和健康检测都不再出现，设置里可以恢复。",
             onConfirm = {
-                config?.let { store.hideSite(it.url, site.key, site.name) }
+                config?.let { store.hideSite(it.url, site.key, site.name, wasOk = (health[site.key] ?: store.siteHealth(it.url)[site.key] ?: 1L) >= 0) }
                 hiddenKeys = hiddenKeys + site.key
                 notice = "已删除站点「${site.name}」，设置里可恢复"
                 pendingSite = null
@@ -1147,11 +1268,14 @@ fun HomeScreen(
 @Composable
 fun SiteHomeScreen(isTv: Boolean, site: Site, spider: String, onVod: (Vod) -> Unit, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var categories by remember { mutableStateOf<List<Category>>(emptyList()) }
-    var vods by remember { mutableStateOf<List<Vod>>(emptyList()) }
-    var selected by remember { mutableStateOf<String?>(null) }
-    var page by remember { mutableIntStateOf(1) }
-    var loading by remember { mutableStateOf(true) }
+    val cachedSite = remember { ScreenCache.siteHome[site.key] }
+    var categories by remember { mutableStateOf(cachedSite?.cats ?: emptyList()) }
+    var vods by remember { mutableStateOf(cachedSite?.vods ?: emptyList()) }
+    var selected by remember { mutableStateOf(cachedSite?.selected) }
+    var page by remember { mutableIntStateOf(cachedSite?.page ?: 1) }
+    var loading by remember { mutableStateOf(cachedSite == null) }
+    fun saveSiteCache() { ScreenCache.siteHome[site.key] =
+        ScreenCache.SiteState(categories, vods, selected, page) }
     var error by remember { mutableStateOf<String?>(null) }
 
     fun loadHome() {
@@ -1161,7 +1285,7 @@ fun SiteHomeScreen(isTv: Boolean, site: Site, spider: String, onVod: (Vod) -> Un
                 val (cats, list) = withContext(Dispatchers.IO) { CmsApi.home(site, spider) }
                 categories = if (site.categories.isNotEmpty())
                     cats.filter { it.name in site.categories }.ifEmpty { cats } else cats
-                vods = list; selected = null; page = 1
+                vods = list; selected = null; page = 1; saveSiteCache()
             } catch (e: Exception) {
                 error = e.message ?: "加载失败"
             } finally { loading = false }
@@ -1173,12 +1297,13 @@ fun SiteHomeScreen(isTv: Boolean, site: Site, spider: String, onVod: (Vod) -> Un
         scope.launch {
             try {
                 vods = withContext(Dispatchers.IO) { CmsApi.category(site, cat.id, 1, spider) }
+                saveSiteCache()
             } catch (e: Exception) { error = e.message ?: "加载失败" }
             finally { loading = false }
         }
     }
 
-    LaunchedEffect(site.key) { loadHome() }
+    LaunchedEffect(site.key) { if (cachedSite == null) loadHome() }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1270,10 +1395,14 @@ fun SearchScreen(
     isTv: Boolean, keyword: String, config: BoxConfig?, store: Store,
     onVod: (Site, Vod) -> Unit, onBack: () -> Unit
 ) {
-    var results by remember { mutableStateOf<List<Pair<Site, Vod>>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
+    val cacheKey = keyword + "|" + (config?.url ?: "")
+    val cachedSearch = remember { ScreenCache.search[cacheKey] }
+    var results by remember { mutableStateOf(cachedSearch?.results ?: emptyList()) }
+    var loading by remember { mutableStateOf(cachedSearch == null) }
     var doneSites by remember { mutableIntStateOf(0) }
-    var failedSites by remember { mutableIntStateOf(0) }
+    var failedSites by remember { mutableIntStateOf(cachedSearch?.failed ?: 0) }
+    val searchGridState = rememberLazyGridState(
+        cachedSearch?.scrollIndex ?: 0, cachedSearch?.scrollOffset ?: 0)
     val hidden = config?.let { store.hiddenSiteKeys(it.url) } ?: emptySet()
     val searchableSites = config?.sites?.filter { it.searchable && it.key !in hidden } ?: emptyList()
     // 配置把 searchable 全标 0 时兜底搜全部站点，避免点了没反应
@@ -1283,6 +1412,7 @@ fun SearchScreen(
     val totalSites = sitesToSearch.size
 
     LaunchedEffect(keyword, config?.url) {
+        if (cachedSearch != null) return@LaunchedEffect // 返回秒显上次结果，不重搜
         loading = true; results = emptyList(); doneSites = 0; failedSites = 0
         if (sitesToSearch.isEmpty()) { loading = false; return@LaunchedEffect }
         // 并行逐站搜索（限 8 并发），单站 8 秒超时跳过，不卡死整页
@@ -1310,12 +1440,19 @@ fun SearchScreen(
             }.awaitAll()
         }
         loading = false
+        ScreenCache.search[cacheKey] = ScreenCache.SearchState(results, failedSites,
+            searchGridState.firstVisibleItemIndex, searchGridState.firstVisibleItemScrollOffset)
+    }
+    LaunchedEffect(searchGridState) {
+        snapshotFlow { searchGridState.firstVisibleItemIndex to searchGridState.firstVisibleItemScrollOffset }
+            .collect { (i, o) -> ScreenCache.search[cacheKey]?.let {
+                ScreenCache.search[cacheKey] = it.copy(scrollIndex = i, scrollOffset = o) } }
     }
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    Column(Modifier.fillMaxSize().padding(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← 返回") }
-            Text("搜索：$keyword", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("搜索：$keyword", fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.width(10.dp))
             if (loading) Text("已搜 $doneSites/$totalSites 站点…", fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
@@ -1347,6 +1484,7 @@ fun SearchScreen(
                 if (failedSites > 0) "（本次 $failedSites 个站点超时/失败）" else "" + "。")
         } else {
             LazyVerticalGrid(
+                state = searchGridState,
                 columns = GridCells.Adaptive(posterMinDp(isTv)),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -1388,7 +1526,7 @@ fun DetailScreen(
     var vod by remember { mutableStateOf(initial) }
     var loading by remember { mutableStateOf(initial.playUrl.isBlank()) }
     var error by remember { mutableStateOf<String?>(null) }
-    var lineIndex by remember { mutableIntStateOf(0) }
+    var lineIndex by remember { mutableIntStateOf(ScreenCache.detailLine[site.key + "|" + initial.id] ?: 0) }
     var favorite by remember { mutableStateOf(store.isFavorite(site.key, initial.id)) }
     val context = LocalContext.current
 
@@ -1412,9 +1550,18 @@ fun DetailScreen(
     fun playEpisode(eps: List<Pair<String, String>>, idx: Int, startMs: Long, flag: String) {
         val ep = eps.getOrNull(idx) ?: return
         val cacheKey = site.key + "|" + flag + "|" + ep.second
+        // 自动连播下一集：同线路解析（带缓存），电视剧/短剧都走这里
+        val resolver: suspend (Int) -> Pair<String, Map<String, String>> = { nextIdx ->
+            val nextEp = eps[nextIdx]
+            val key = site.key + "|" + flag + "|" + nextEp.second
+            PlayCache.getResolved(key) ?: withContext(Dispatchers.IO) {
+                CmsApi.playUrl(site, spider, flag, nextEp.second, parses)
+            }.also { PlayCache.putResolved(key, it.first, it.second) }
+        }
         PlayCache.getResolved(cacheKey)?.let { (url, headers) ->
             val resolved = eps.mapIndexed { i, e -> if (i == idx) e.first to url else e }
-            onPlay(playRequest(site, vod, resolved, idx, startMs, store).copy(headers = headers))
+            onPlay(playRequest(site, vod, resolved, idx, startMs, store)
+                .copy(headers = headers, resolveEpisode = resolver))
             return
         }
         resolving = true; error = null
@@ -1426,7 +1573,7 @@ fun DetailScreen(
                 PlayCache.putResolved(cacheKey, url, headers)
                 val resolved = eps.mapIndexed { i, e -> if (i == idx) e.first to url else e }
                 onPlay(playRequest(site, vod, resolved, idx, startMs, store)
-                    .copy(headers = headers))
+                    .copy(headers = headers, resolveEpisode = resolver))
             } catch (e: Exception) {
                 // 本线路解析失败：自动试其他线路的同一集
                 var played = false
@@ -1518,7 +1665,7 @@ fun DetailScreen(
                     item {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(lines.indices.toList()) { i ->
-                                Chip(lines[i].first, selected = lineIndex == i) { lineIndex = i }
+                                Chip(lines[i].first, selected = lineIndex == i) { lineIndex = i; ScreenCache.detailLine[site.key + "|" + initial.id] = i }
                             }
                         }
                     }
@@ -1527,15 +1674,31 @@ fun DetailScreen(
                     fontWeight = FontWeight.Bold) }
                 item {
                     val eps = lines[lineIndex].second
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(if (isTv) 130.dp else 96.dp),
-                        modifier = Modifier.height(((eps.size / 4 + 1) * 56).coerceAtMost(420).dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(eps.indices.toList()) { i ->
-                            Chip(eps[i].first) {
-                                playEpisode(eps, i, 0, lines[lineIndex].first)
+                    var segment by remember(lineIndex, eps.size) { mutableIntStateOf(0) }
+                    val segSize = 30
+                    val segCount = (eps.size + segSize - 1) / segSize
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (eps.size > 50) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(segCount) { seg ->
+                                    Chip("${seg * segSize + 1}-${minOf((seg + 1) * segSize, eps.size)}",
+                                        selected = segment == seg) { segment = seg }
+                                }
+                            }
+                        }
+                        val shownIdx = eps.indices.filter {
+                            eps.size <= 50 || it / segSize == segment }
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(if (isTv) 130.dp else 96.dp),
+                            modifier = Modifier.height(
+                                ((shownIdx.size / 4 + 1) * 52).coerceAtMost(360).dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(shownIdx) { i ->
+                                Chip(eps[i].first) {
+                                    playEpisode(eps, i, 0, lines[lineIndex].first)
+                                }
                             }
                         }
                     }
@@ -1568,13 +1731,28 @@ fun playRequest(
 @Composable
 fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store, onPlay: (PlayRequest) -> Unit) {
     val scope = rememberCoroutineScope()
-    var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
+    val cachedLive = remember { ScreenCache.live?.takeIf { it.configUrl == (config?.url ?: "") } }
+    var channels by remember { mutableStateOf(cachedLive?.channels ?: emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var sourceName by remember { mutableStateOf("") }
+    var sourceName by remember { mutableStateOf(cachedLive?.sourceName ?: "") }
     var manualUrl by remember { mutableStateOf("") }
-    var group by remember { mutableStateOf<String?>(null) }
-    var programmes by remember { mutableStateOf<List<Programme>>(emptyList()) }
+    var showManual by remember { mutableStateOf(false) }
+    var group by remember { mutableStateOf(cachedLive?.group) }
+    var programmes by remember { mutableStateOf(cachedLive?.programmes ?: emptyList()) }
+    var channelKeyword by remember { mutableStateOf("") }
+    var favorites by remember { mutableStateOf(store.liveFavorites) }
+    val liveGridState = rememberLazyGridState(
+        cachedLive?.scrollIndex ?: 0, cachedLive?.scrollOffset ?: 0)
+    fun saveLiveCache() {
+        ScreenCache.live = ScreenCache.LiveState(config?.url ?: "", channels, group,
+            sourceName, programmes, liveGridState.firstVisibleItemIndex,
+            liveGridState.firstVisibleItemScrollOffset)
+    }
+    LaunchedEffect(liveGridState) {
+        snapshotFlow { liveGridState.firstVisibleItemIndex to liveGridState.firstVisibleItemScrollOffset }
+            .collect { (i, o) -> ScreenCache.live = ScreenCache.live?.copy(scrollIndex = i, scrollOffset = o) }
+    }
 
     fun loadEpg(epgUrl: String) {
         if (epgUrl.isBlank() || epgUrl.contains("{name}")) { programmes = emptyList(); return }
@@ -1585,118 +1763,205 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store, onPlay: (PlayReq
             programmes = withContext(Dispatchers.IO) {
                 runCatching { EpgParser.parse(Http.get(url)) }.getOrDefault(emptyList())
             }
+            saveLiveCache()
         }
     }
 
-    fun loadLive(name: String, url: String, epg: String = "") {
-        loading = true; error = null; sourceName = name
+    fun loadLive(name: String, url: String, epg: String = "", silent: Boolean = false) {
+        if (!silent) loading = true
+        error = null; sourceName = name
         scope.launch {
             try {
                 val raw = withContext(Dispatchers.IO) { Http.get(url) }
-                channels = withContext(Dispatchers.Default) { LiveParser.parse(raw) }
-                group = null
-                if (channels.isEmpty()) error = "没解析到频道，确认是 M3U/TXT 直播源地址"
-                else {
+                val parsed = withContext(Dispatchers.Default) { LiveParser.parse(raw) }
+                if (parsed.isEmpty()) {
+                    if (!silent) error = "没解析到频道，确认是 M3U/TXT 直播源地址"
+                } else {
+                    channels = parsed
+                    if (!silent) group = null
                     store.liveUrls = (listOf(url) + store.liveUrls).distinct()
-                    loadEpg(epg)
+                    saveLiveCache(); loadEpg(epg)
                 }
             } catch (e: Exception) {
-                error = "直播源加载失败：${e.message ?: ""}"
+                if (!silent || channels.isEmpty()) error = "直播源加载失败：${e.message ?: ""}"
             } finally { loading = false }
         }
     }
 
     LaunchedEffect(config?.url) {
         val first = config?.lives?.firstOrNull()
-        if (first != null && channels.isEmpty()) loadLive(first.name, first.url, first.epg)
-        else if (channels.isEmpty()) store.liveUrls.firstOrNull()?.let { loadLive("我的直播源", it) }
+        when {
+            // 返回直播页秒显缓存频道，后台静默刷新
+            cachedLive != null && channels.isNotEmpty() ->
+                first?.let { loadLive(it.name, it.url, it.epg, silent = true) }
+            first != null -> loadLive(first.name, first.url, first.epg)
+            else -> store.liveUrls.firstOrNull()?.let { loadLive("我的直播源", it) }
+        }
     }
 
     val groups = channels.map { it.group }.distinct()
-    val shown = if (group == null) channels else channels.filter { it.group == group }
+    val shown = channels.filter { ch ->
+        (group == null || ch.group == group || (group == "★ 收藏" && ch.url in favorites)) &&
+        (channelKeyword.isBlank() || channelKeyword in ch.name)
+    }
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("电视直播", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
+    @Composable
+    fun ChannelCard(ch: Channel) {
+        var focused by remember { mutableStateOf(false) }
+        val epgText = EpgParser.nowNext(programmes, ch.name)
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .background(if (focused) Color(0xFFF5B544) else MaterialTheme.colorScheme.surface)
+                .border(if (store.lastLive == ch.url) 2.dp else 0.dp,
+                    if (store.lastLive == ch.url) Color(0xFFF5B544) else Color.Transparent,
+                    RoundedCornerShape(12.dp))
+                .onFocusChanged { focused = it.isFocused }
+                .clickable {
+                    store.lastLive = ch.url; saveLiveCache()
+                    onPlay(PlayRequest(
+                        title = sourceName.ifBlank { "直播" },
+                        episodes = shown.map { it.name to it.url },
+                        index = shown.indexOf(ch).coerceAtLeast(0),
+                        isLive = true))
+                }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (ch.logo.isNotBlank()) {
+                Poster(ch.logo, Modifier.size(42.dp).clip(RoundedCornerShape(8.dp)), ch.name.take(2))
+                Spacer(Modifier.width(10.dp))
+            } else {
+                Box(Modifier.size(42.dp).clip(RoundedCornerShape(8.dp))
+                    .background(Brush.linearGradient(listOf(Color(0xFF2B3A5E), Color(0xFFF5B544)))),
+                    contentAlignment = Alignment.Center) {
+                    Text(ch.name.take(1), fontWeight = FontWeight.Bold, color = Color.White)
+                }
+                Spacer(Modifier.width(10.dp))
+            }
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(ch.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = if (focused) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface)
+                    Text("● 直播", fontSize = 10.sp, color = Color(0xFFE5484D),
+                        fontWeight = FontWeight.Bold)
+                    if (store.lastLive == ch.url) Text("上次看", fontSize = 10.sp,
+                        color = Color(0xFFF5B544), fontWeight = FontWeight.Bold)
+                }
+                Text(epgText.ifBlank { ch.group }, fontSize = 11.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (focused) Color(0xFF1A1405)
+                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+            }
+            Text(if (ch.url in favorites) "★" else "☆", fontSize = 18.sp,
+                color = Color(0xFFF5B544),
+                modifier = Modifier.clickable {
+                    favorites = if (ch.url in favorites) favorites - ch.url else favorites + ch.url
+                    store.liveFavorites = favorites
+                }.padding(6.dp))
+            Text("▶", fontSize = 16.sp,
+                color = if (focused) Color(0xFF1A1405) else MaterialTheme.colorScheme.primary)
+        }
+    }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("电视直播", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            if (channels.isNotEmpty()) Text("${channels.size} 个频道",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+            Spacer(Modifier.weight(1f))
+            Chip(if (showManual) "收起" else "添加直播源") { showManual = !showManual }
+        }
         if (config != null && config.lives.isNotEmpty()) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyRow(Modifier.padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(config.lives) { live ->
-                    Chip(live.name, selected = sourceName == live.name) { loadLive(live.name, live.url, live.epg) }
+                    Chip(live.name, selected = sourceName == live.name) {
+                        loadLive(live.name, live.url, live.epg)
+                    }
                 }
             }
-            Spacer(Modifier.height(8.dp))
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = manualUrl, onValueChange = { manualUrl = it },
-                placeholder = { Text("粘贴 M3U/TXT 直播源地址") },
-                singleLine = true, modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(10.dp))
-            Button(onClick = {
-                if (manualUrl.isNotBlank()) loadLive("手动直播源", manualUrl.trim())
-            }) { Text("加载") }
+        if (showManual) {
+            Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = manualUrl, onValueChange = { manualUrl = it },
+                    placeholder = { Text("粘贴 M3U/TXT 直播源地址", fontSize = 13.sp) },
+                    singleLine = true, shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier.weight(1f).height(48.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = {
+                    if (manualUrl.isNotBlank()) loadLive("手动直播源", manualUrl.trim())
+                }, modifier = Modifier.height(48.dp),
+                    shape = RoundedCornerShape(24.dp)) { Text("加载") }
+            }
         }
-        if (loading) {
-            Spacer(Modifier.height(12.dp)); CircularProgressIndicator()
+        if (loading && channels.isEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp))
+                Spacer(Modifier.width(10.dp)); Text("正在加载频道…")
+            }
         }
         error?.let {
             Spacer(Modifier.height(8.dp))
             Text(it, color = MaterialTheme.colorScheme.error, fontSize = 14.sp)
         }
         if (channels.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            Text("$sourceName · ${channels.size} 个频道" +
-                if (isTv) " · 播放时遥控器上下换台" else "",
-                fontSize = 13.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
-            LazyRow(
-                Modifier.padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                item { Chip("全部", selected = group == null) { group = null } }
-                items(groups) { g -> Chip(g, selected = group == g) { group = g } }
-            }
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(if (isTv) 200.dp else 150.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                items(shown, key = { it.group + it.name + it.url }) { ch ->
-                    var focused by remember { mutableStateOf(false) }
-                    Column(
-                        Modifier.clip(RoundedCornerShape(10.dp))
-                            .background(if (focused) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.surface)
-                            .onFocusChanged { focused = it.isFocused }
-                            .clickable {
-                                val eps = shown.map { it.name to it.url }
-                                onPlay(PlayRequest(
-                                    title = sourceName.ifBlank { "直播" },
-                                    episodes = eps,
-                                    index = shown.indexOf(ch).coerceAtLeast(0),
-                                    isLive = true
-                                ))
-                            }
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
+            OutlinedTextField(
+                value = channelKeyword, onValueChange = { channelKeyword = it },
+                placeholder = { Text("搜频道", fontSize = 13.sp) },
+                singleLine = true, shape = RoundedCornerShape(24.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(44.dp)
+            )
+            if (isTv || landscape) {
+                Row(Modifier.weight(1f).padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LazyColumn(Modifier.width(if (isTv) 170.dp else 130.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item { Chip("全部频道", selected = group == null) { group = null; saveLiveCache() } }
+                        item { Chip("★ 收藏", selected = group == "★ 收藏") { group = "★ 收藏"; saveLiveCache() } }
+                        items(groups) { g ->
+                            Chip(g, selected = group == g) { group = g; saveLiveCache() }
+                        }
+                    }
+                    LazyVerticalGrid(
+                        state = liveGridState,
+                        columns = GridCells.Adaptive(if (isTv) 300.dp else 260.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text(ch.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1,
-                            color = if (focused) Color(0xFF1A1405)
-                                else MaterialTheme.colorScheme.onSurface)
-                        val epgText = EpgParser.nowNext(programmes, ch.name)
-                        if (epgText.isNotBlank()) Text(epgText, fontSize = 11.sp, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (focused) Color(0xFF1A1405)
-                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                        items(shown, key = { it.group + it.name + it.url }) { ch -> ChannelCard(ch) }
                     }
                 }
+            } else {
+                LazyRow(Modifier.padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item { Chip("全部", selected = group == null) { group = null; saveLiveCache() } }
+                    item { Chip("★ 收藏", selected = group == "★ 收藏") { group = "★ 收藏"; saveLiveCache() } }
+                    items(groups) { g -> Chip(g, selected = group == g) { group = g; saveLiveCache() } }
+                }
+                LazyVerticalGrid(
+                    state = liveGridState,
+                    columns = GridCells.Fixed(1),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    items(shown, key = { it.group + it.name + it.url }) { ch -> ChannelCard(ch) }
+                }
             }
-            Text(if (programmes.isNotEmpty()) "节目单已加载，频道下方显示正在播/下一节目"
-                else "节目单：配置带 epg 地址时自动显示正在播节目",
-                fontSize = 11.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.5f))
+            if (shown.isEmpty()) Text("没有符合的频道，换个分组或清空搜索。",
+                fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
         } else if (!loading) {
             Spacer(Modifier.height(12.dp))
-            Text("导入带直播的配置，或在上面粘贴 M3U/TXT 直播源地址。影视盒子不预置直播源。",
+            Text("导入带直播的配置，或点「添加直播源」粘贴 M3U/TXT 地址。影视盒子不预置直播源。",
                 fontSize = 14.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
         }
     }
@@ -1787,7 +2052,15 @@ fun SettingsScreen(
     onClearConfig: () -> Unit, onPushReceive: () -> Unit, config: BoxConfig?
 ) {
     var entries by remember { mutableStateOf(store.sourceEntries) }
-    var hidden by remember { mutableStateOf(store.hiddenSites()) }
+    // 已删站点只保留成功过可恢复的，不成功的自动清理不占屏
+    var hidden by remember {
+        store.pruneHiddenSites { h -> h.wasOk ||
+            (store.siteHealth(h.configUrl)[h.siteKey] ?: -1L) >= 0 }
+        mutableStateOf(store.hiddenSites())
+    }
+    var showEntries by remember { mutableStateOf(true) }
+    var showSiteGrid by remember { mutableStateOf(false) }
+    var showHidden by remember { mutableStateOf(false) }
     var pendingSource by remember { mutableStateOf<SourceEntry?>(null) }
     var confirmAction by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -1812,13 +2085,13 @@ fun SettingsScreen(
         item { Text("设置", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
         item {
             Column(Modifier.clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
                 Text("配置管理", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    if (config != null) "当前：${config.name}\n${config.url}"
+                    if (config != null) "当前：${config.name} · ${config.sites.size} 个站点"
                     else "未导入配置",
-                    fontSize = 13.sp,
+                    fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                 )
                 Spacer(Modifier.height(10.dp))
@@ -1831,23 +2104,16 @@ fun SettingsScreen(
                 Text("配置全在这里配：导入、多仓切换、源删除、站点管理、推送二维码。成功才保存，失败不保存、不覆盖上次成功的。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
-                if (store.configUrls.size > 1) {
-                    Spacer(Modifier.height(10.dp))
-                    Text("已保存的配置（点选切换）：", fontSize = 13.sp)
-                    store.configUrls.forEach { url ->
-                        TextButton(onClick = { onLoadConfig(url) }) {
-                            Text(url, fontSize = 12.sp, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
             }
         }
         notice?.let { item { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) } }
         item {
             Column {
-                Text("源配置（${entries.size} 条 · 点选切换 · 可批量删除）",
-                    fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("已保存配置（${entries.size} 条）",
+                        Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Chip(if (showEntries) "收起 ▴" else "展开 ▾") { showEntries = !showEntries }
+                }
                 Text("自动提示可用性：可用保留，不可用不导入。当前源不可用会自动切换到可用源。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
@@ -1901,7 +2167,9 @@ fun SettingsScreen(
                 }
             }
         }
-        if (entries.isEmpty()) {
+        if (!showEntries) {
+            // 折叠时不占屏
+        } else if (entries.isEmpty()) {
             item { Text("还没有源配置。导入多仓或整份源清单后会出现在这里。",
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f)) }
@@ -1981,9 +2249,15 @@ fun SettingsScreen(
                 }
             }
             item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("站点列表", Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Chip(if (showSiteGrid) "收起 ▴" else "展开 ▾") { showSiteGrid = !showSiteGrid }
+                }
+            }
+            if (showSiteGrid) item {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(if (isTv) 220.dp else 150.dp),
-                    modifier = Modifier.height(if (isTv) 420.dp else 380.dp),
+                    modifier = Modifier.height(if (isTv) 360.dp else 300.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -2033,14 +2307,19 @@ fun SettingsScreen(
         }
         item {
             Column(Modifier.clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
-                Text("已删站点（${hidden.size} 个）", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("已删站点（${hidden.size} 个 · 只留成功过的）",
+                        Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    if (hidden.isNotEmpty())
+                        Chip(if (showHidden) "收起 ▴" else "展开 ▾") { showHidden = !showHidden }
+                }
                 Spacer(Modifier.height(6.dp))
                 if (hidden.isEmpty()) {
-                    Text("没有已删站点。首页站点下方点「删除」后会出现在这里，可恢复。",
+                    Text("没有可恢复的已删站点。不成功的已删站点已自动清理，不占屏。",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
-                } else {
+                } else if (showHidden) {
                     hidden.forEach { h ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(h.siteName, Modifier.weight(1f), fontSize = 14.sp,
@@ -2055,14 +2334,14 @@ fun SettingsScreen(
                     Spacer(Modifier.height(6.dp))
                     Button(onClick = {
                         store.restoreAllSites(); hidden = emptyList()
-                        notice = "已恢复全部站点"
+                        notice = "已恢复全部成功站点"
                     }) { Text("全部恢复") }
                 }
             }
         }
         item {
             Column(Modifier.clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
                 Text("数据删除", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2073,7 +2352,7 @@ fun SettingsScreen(
         }
         item {
             Column(Modifier.clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
                 Text("播放器", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(8.dp))
                 Text("默认倍速", fontSize = 13.sp)
@@ -2107,6 +2386,14 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
+                var autoNext by remember { mutableStateOf(store.autoNext) }
+                Text("自动连播下一集（电视剧/短剧播完自动下一集，片尾倒计时可取消）", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 6.dp)) {
+                    Chip("自动连播开", selected = autoNext) { autoNext = true; store.autoNext = true }
+                    Chip("自动连播关", selected = !autoNext) { autoNext = false; store.autoNext = false }
+                }
+                Spacer(Modifier.height(8.dp))
                 Text("屏幕自适应：画面按屏幕尺寸/比例自动适配，刘海挖孔安全区避让，海报墙列数随屏宽变化。投屏在播放页点「投屏」。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
@@ -2117,7 +2404,7 @@ fun SettingsScreen(
         }
         item {
             Column(Modifier.clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
                 Text("外观", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2142,7 +2429,7 @@ fun SettingsScreen(
         }
         item {
             Column(Modifier.clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
                 Text("应用更新", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(6.dp))
                 Text("当前版本 v${AppUpdate.CURRENT}。新版在 GitHub Releases 发布，点检查更新有新版会弹窗下载安装。",
@@ -2180,13 +2467,12 @@ fun SettingsScreen(
         }
         item {
             Column(Modifier.clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
                 Text("规划中（未实现，不冒充）", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(8.dp))
                 listOf(
                     "弹幕开关与弹幕源",
                     "网盘播放（阿里/夸克等）与解析接口",
-                    "DLNA 投屏到电视",
                 ).forEach {
                     Text("· $it —— 规划中", fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
@@ -2195,7 +2481,7 @@ fun SettingsScreen(
         }
         item {
             Column(Modifier.clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                .background(MaterialTheme.colorScheme.surface).padding(12.dp)) {
                 Text("安全说明", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(6.dp))
                 Text("导入配置后，配置里的 JS/爬虫站点会运行第三方代码，这是这类配置的工作方式。" +
@@ -2205,7 +2491,7 @@ fun SettingsScreen(
             }
         }
         item {
-            Text("影视盒子 v1.4 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
+            Text("影视盒子 v1.5 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
         }
@@ -2233,8 +2519,9 @@ fun SettingsScreen(
         ConfirmDialog("删除站点？",
             "确定删除站点「${site.name}」吗？删后首页不出现，下面可恢复。",
             onConfirm = {
-                config?.let { store.hideSite(it.url, site.key, site.name) }
-                hidden = store.hiddenSites(); pendingSite = null
+                config?.let { store.hideSite(it.url, site.key, site.name,
+                    wasOk = (siteHealth[site.key] ?: -1L) >= 0) }
+                hidden = store.hiddenSites().filter { it.wasOk }; pendingSite = null
                 notice = "已删除站点「${site.name}」"
             }, onDismiss = { pendingSite = null })
     }
@@ -2281,8 +2568,8 @@ fun SettingsScreen(
                 if (targets.size > 5) " 等 ${targets.size} 个" else "",
             confirm = if (usableTargets.isNotEmpty()) "仍要删除可用站点" else "批量删除",
             onConfirm = {
-                store.hideSites(config.url, targets.map { it.key to it.name })
-                hidden = store.hiddenSites()
+                store.hideSites(config.url, targets.map { Triple(it.key, it.name, (siteHealth[it.key] ?: -1L) >= 0) })
+                hidden = store.hiddenSites().filter { it.wasOk }
                 selectedSites = emptySet(); confirmBatchSites = false
                 notice = "已批量删除 ${targets.size} 个站点"
             }, onDismiss = { confirmBatchSites = false })
@@ -2455,7 +2742,7 @@ fun SourceRow(
                 },
                 RoundedCornerShape(10.dp))
             .onFocusChanged { focused = it.isFocused }
-            .clickable { onClick() }.padding(14.dp),
+            .clickable { onClick() }.padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (onToggleCheck != null) {
@@ -2470,14 +2757,15 @@ fun SourceRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     (if (multi) "多仓 · " else "单源 · ") + name,
-                    fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                    fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     color = if (focused) Color(0xFF1A1405) else MaterialTheme.colorScheme.onSurface
                 )
                 if (active) StatusBadge(status, active = true)
                 if (status != null) StatusBadge(status)
             }
-            Text(url, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            Text(runCatching { java.net.URL(url).host }.getOrDefault(url),
+                fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = if (focused) Color(0xFF1A1405)
                     else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f))
         }
