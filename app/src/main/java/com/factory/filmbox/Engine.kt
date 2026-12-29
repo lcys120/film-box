@@ -434,7 +434,7 @@ object DrpyRule {
         }
         return JsoupBridge.select(html, parts[0]).mapNotNull { e ->
             val name = field(e, parts.getOrNull(1).orEmpty())
-            if (name.isBlank()) return@mapNotNull null
+            if (name.isBlank() || AdultFilter.isAdult(name)) return@mapNotNull null
             val link = field(e, parts.getOrNull(4).orEmpty())
                 .ifBlank { e.select("a").firstOrNull()?.attr("href").orEmpty() }
             Vod(

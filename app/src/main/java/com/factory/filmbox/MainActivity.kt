@@ -306,7 +306,11 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
     val appContext = LocalContext.current
     // 首次打开预置可选种子直播源（无种子包什么都不做）；已保存源覆盖升级保留
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { LiveSeed.ensure(appContext, store) }
+        withContext(Dispatchers.IO) {
+            LiveSeed.ensure(appContext, store)
+            ConfigSeed.ensure(appContext, store)
+            SourceSeed.ensure(appContext, store)
+        }
     }
     // 默认进直播/首页（设置可选，TV 智能）
     var screen by remember {
@@ -355,7 +359,10 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
 
     // 探测一条源是否可用：能拉取并解析出配置（或多仓仓库列表）才算可用
     suspend fun probeSource(url: String): Pair<BoxConfig?, List<Pair<String, String>>> {
-        val raw = withContext(Dispatchers.IO) { Http.get(url, 8000) }
+        val raw = withContext(Dispatchers.IO) {
+            if (url.startsWith("local:")) ConfigSeed.readLocal(appContext, url)
+            else Http.get(url, 8000)
+        }
         return try {
             withContext(Dispatchers.Default) { ConfigParser.parse(url, raw) } to emptyList()
         } catch (e: MultiWarehouseException) {
@@ -2506,7 +2513,9 @@ fun SettingsScreen(
                                     entries.map { entry -> async(Dispatchers.IO) {
                                         val start = System.currentTimeMillis()
                                         val ok = runCatching {
-                                            val raw = Http.get(entry.url, 8000)
+                                            val raw = if (entry.url.startsWith("local:"))
+                                                ConfigSeed.readLocal(settingsContext, entry.url)
+                                            else Http.get(entry.url, 8000)
                                             runCatching { ConfigParser.parse(entry.url, raw) }
                                                 .recoverCatching {
                                                     if (it is MultiWarehouseException) null
@@ -2771,6 +2780,18 @@ fun SettingsScreen(
                     modifier = Modifier.padding(top = 6.dp)) {
                     Chip("自动连播开", selected = autoNext) { autoNext = true; store.autoNext = true }
                     Chip("自动连播关", selected = !autoNext) { autoNext = false; store.autoNext = false }
+                }
+                Spacer(Modifier.height(8.dp))
+                var adultFilter by remember { mutableStateOf(store.adultFilterEnabled) }
+                Text("成人内容过滤（默认开：导入配置/直播时自动剔除成人站点、直播源与频道）", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 6.dp)) {
+                    Chip("成人过滤开", selected = adultFilter) {
+                        adultFilter = true; store.adultFilterEnabled = true
+                    }
+                    Chip("成人过滤关", selected = !adultFilter) {
+                        adultFilter = false; store.adultFilterEnabled = false
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text("屏幕自适应：画面按屏幕尺寸/比例自动适配，刘海挖孔安全区避让，海报墙列数随屏宽变化。投屏在播放页点「投屏」。",

@@ -22,6 +22,208 @@ import java.util.zip.GZIPInputStream
 //   type 3 = spider/JS    (JS engine + jar spider, see Engine.kt)
 // ---------------------------------------------------------------------------
 
+
+/** 成人内容过滤（默认开，设置可关）：导入配置/源清单/直播时自动剔除
+ *  名称、key 或地址命中成人关键词与成人分区标记的站点、直播源、解析与频道。 */
+object AdultFilter {
+    @Volatile var enabled: Boolean = true
+    private val keywords = listOf(
+        "1024核工厂",
+        "18+",
+        "18禁",
+        "91av",
+        "91porn",
+        "91rb",
+        "91制片",
+        "91麻豆",
+        "98资源",
+        "adult",
+        "avgle",
+        "avstar",
+        "av女",
+        "av片",
+        "a片",
+        "beeg",
+        "bongacams",
+        "boyfriend",
+        "brazzers",
+        "cam4",
+        "camgirl",
+        "chaturbate",
+        "cosplay福利",
+        "dsys",
+        "eporner",
+        "erotic",
+        "evilangel",
+        "fansly",
+        "fc2",
+        "fullhd",
+        "gay porn",
+        "haijiao",
+        "hentai",
+        "hustler",
+        "jable",
+        "jav",
+        "jav36",
+        "javbus",
+        "javdb",
+        "lesbian porn",
+        "lsb资源",
+        "missav",
+        "momo",
+        "netflav",
+        "njav",
+        "ntr",
+        "nude",
+        "onlyfans",
+        "patreon福利",
+        "playboy",
+        "porn",
+        "pornhub",
+        "r18",
+        "redtube",
+        "sex",
+        "shemale",
+        "sis001",
+        "sm调教",
+        "spankbang",
+        "stripchat",
+        "striptease",
+        "supjav",
+        "swag",
+        "t66y",
+        "thisav",
+        "trans porn",
+        "tube8",
+        "twojav",
+        "webcam girl",
+        "xnxx",
+        "xvideos",
+        "xxx",
+        "youporn",
+        "一夜情",
+        "三级片",
+        "丝袜",
+        "主播直播",
+        "乐播资源",
+        "人妻",
+        "优质资源",
+        "会所嫩模",
+        "伦理",
+        "做爱",
+        "偷拍",
+        "催眠",
+        "写真",
+        "制服诱惑",
+        "午夜剧场",
+        "嘿嘿资源",
+        "国产资源",
+        "夜总会",
+        "大地资源",
+        "天美传媒",
+        "套图",
+        "女仆",
+        "女优",
+        "嫖娼",
+        "嫩模",
+        "学生妹",
+        "少妇",
+        "幸福资源",
+        "幼女",
+        "快车资源",
+        "性吧",
+        "性爱",
+        "情色",
+        "成人",
+        "护士",
+        "捆绑",
+        "无码",
+        "星空传媒",
+        "春宫",
+        "有码",
+        "杏吧",
+        "极品资源",
+        "果冻传媒",
+        "桃色",
+        "桃花族",
+        "桃花资源",
+        "森林资源",
+        "榴社区",
+        "泥视频",
+        "海角社区",
+        "淫",
+        "淫妻",
+        "激情片",
+        "火速资源",
+        "熟女",
+        "爱城",
+        "玩偶",
+        "玩具社区",
+        "电车",
+        "男优",
+        "痴汉",
+        "白嫖资源",
+        "百花资源",
+        "皇家华人",
+        "直播秀",
+        "看资源",
+        "禁果",
+        "禁片",
+        "福利",
+        "福利姬",
+        "秀场",
+        "私人资源",
+        "私房",
+        "空姐",
+        "第一会所",
+        "精品资源",
+        "约炮",
+        "绿帽",
+        "网红主播",
+        "美女直播",
+        "美少女资源",
+        "老司机",
+        "肉番",
+        "自慰",
+        "色情",
+        "色花堂",
+        "艳情",
+        "草榴",
+        "萝莉",
+        "蜜桃",
+        "蜜桃传媒",
+        "裸",
+        "调教",
+        "里番",
+        "限制级",
+        "风月",
+        "飘零资源",
+        "香奶",
+        "香蕉资源",
+        "骚",
+        "麻豆",
+        "麻豆传媒",
+        "黄片",
+        "黄色",
+        "👭",
+        "💞",
+        "🔞"
+    )
+    fun isAdult(vararg texts: String?): Boolean {
+        if (!enabled) return false
+        val s = texts.filterNotNull().joinToString(" ").lowercase()
+        if (s.isBlank()) return false
+        for (kw in keywords) {
+            val k = kw.lowercase()
+            if (k.length <= 3 && k.all { it.code < 128 }) {
+                if (Regex("(?<![a-z])" + Regex.escape(k) + "(?![a-z])").containsMatchIn(s))
+                    return true
+            } else if (k in s) return true
+        }
+        return false
+    }
+}
+
 data class Site(
     val key: String,
     val name: String,
@@ -255,7 +457,8 @@ object ConfigParser {
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
                         val u = o.optString("url").trim()
-                        if (u.isNotBlank()) add(o.optString("name").ifBlank { u } to u)
+                        val n = o.optString("name").ifBlank { u }
+                        if (u.isNotBlank() && !AdultFilter.isAdult(n, u)) add(n to u)
                     }
                 }
             )
@@ -266,6 +469,7 @@ object ConfigParser {
                 val o = arr.optJSONObject(i) ?: continue
                 val api = o.optString("api").trim()
                 if (api.isBlank()) continue
+                if (AdultFilter.isAdult(o.optString("name"), o.optString("key"), api)) continue
                 add(
                     Site(
                         key = o.optString("key").ifBlank { "site$i" },
@@ -295,6 +499,7 @@ object ConfigParser {
                 val o = arr.optJSONObject(i) ?: continue
                 val u = o.optString("url").trim()
                 if (u.isBlank()) continue
+                if (AdultFilter.isAdult(o.optString("name"), u)) continue
                 add(
                     LiveSource(
                         name = o.optString("name").ifBlank { "直播${i + 1}" },
@@ -317,7 +522,8 @@ object ConfigParser {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val u = o.optString("url").trim()
-                    if (u.startsWith("http"))
+                    if (u.startsWith("http") &&
+                        !AdultFilter.isAdult(o.optString("name"), u))
                         add(o.optString("name").ifBlank { "解析${i + 1}" } to u)
                 }
             }
@@ -437,7 +643,9 @@ object CmsApi {
             val arr = json.optJSONArray("list") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                parseVod(o, base).takeIf { it.name.isNotBlank() }?.let { add(it) }
+                parseVod(o, base).takeIf {
+                    it.name.isNotBlank() && !AdultFilter.isAdult(it.name, it.typeName)
+                }?.let { add(it) }
             }
         }
         return cats to vods
@@ -657,7 +865,8 @@ object XmlCms {
                     playUrl = dd.joinToString("$$$") { it.groupValues[2].trim() },
                     score = tag(b, "score")
                 )
-            }.filter { it.name.isNotBlank() }.toList()
+            }.filter { it.name.isNotBlank() &&
+                !AdultFilter.isAdult(it.name, it.typeName) }.toList()
         return cats to vods
     }
 
@@ -713,7 +922,9 @@ object LiveParser {
         val text = raw.trim().trimStart('﻿')
         val parsed = if (text.startsWith("#EXTM3U") || text.contains("#EXTINF")) parseM3u(text)
             else parseTxt(text)
-        if (parsed.isNotEmpty()) return mergeBackups(parsed)
+        val clean = parsed.filter { !AdultFilter.isAdult(it.group, it.name) }
+        if (clean.isNotEmpty()) return mergeBackups(clean)
+        if (parsed.isNotEmpty()) return emptyList()
         // 单条直播流地址（.m3u8 / RTSP 本身就是一个频道）
         if (fallbackUrl.startsWith("rtsp://", true))
             return listOf(Channel("直播", fallbackName.ifBlank { "直播频道" }, fallbackUrl))
@@ -783,6 +994,22 @@ object LiveParser {
 class Store(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("filmbox", Context.MODE_PRIVATE)
+
+    init { AdultFilter.enabled = adultFilterEnabled }
+
+    /** 成人内容过滤（默认开）：导入时自动剔除成人站点/直播/频道 */
+    var adultFilterEnabled: Boolean
+        get() = prefs.getBoolean("adult_filter", true)
+        set(v) { prefs.edit().putBoolean("adult_filter", v).apply()
+            AdultFilter.enabled = v }
+
+    var configSeedVersion: Int
+        get() = prefs.getInt("config_seed_version", 0)
+        set(v) = prefs.edit().putInt("config_seed_version", v).apply()
+
+    var sourceSeedVersion: Int
+        get() = prefs.getInt("source_seed_version", 0)
+        set(v) = prefs.edit().putInt("source_seed_version", v).apply()
 
     var configUrls: List<String>
         get() = prefs.getString("config_urls", "")!!.split("\n").filter { it.isNotBlank() }
@@ -1151,7 +1378,7 @@ object SourceListParser {
                 .replace(Regex("""^\d+[、.．)]\s*"""), "").trim()
             if (name.isBlank()) name = runCatching { URL(url).host }.getOrDefault(url)
             val multi = multiSection || name.contains("多仓")
-            out.add(SourceEntry(name, url, multi))
+            if (!AdultFilter.isAdult(name, url)) out.add(SourceEntry(name, url, multi))
         }
         return out.distinctBy { it.url }
             .sortedWith(compareByDescending<SourceEntry> { it.multi })
@@ -1227,7 +1454,8 @@ object LiveListParser {
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
                         val u = o.optString("url").trim()
-                        if (u.startsWith("http")) add(LiveEntry(
+                        if (u.startsWith("http") &&
+                            !AdultFilter.isAdult(o.optString("name"), u)) add(LiveEntry(
                             o.optString("name").ifBlank { "直播源${i + 1}" }, u,
                             o.optString("epg").trim()))
                     }
@@ -1246,7 +1474,7 @@ object LiveListParser {
                 .replace(Regex("""^\d+[、.．)]\s*"""), "").trim()
             if (name.isBlank())
                 name = runCatching { URL(url).host }.getOrDefault("直播源")
-            out.add(LiveEntry(name, url))
+            if (!AdultFilter.isAdult(name, url)) out.add(LiveEntry(name, url))
         }
         return out.distinctBy { it.url }
     }
@@ -1348,6 +1576,93 @@ object LiveSeed {
             }
             store.liveSeedVersion = version
             store.liveSeedDone = true
+        }
+    }
+}
+
+/** 可选配置种子：构建时若 assets 里放了 config_seed.json，自动预置为本机配置
+ *  （local:config_seed.json），并可在设置里切换/删除。公开构建不带种子文件，
+ *  什么都不预置。种子带版本号（assets/config_seed_version.txt）：覆盖升级时
+ *  更新本机配置内容，只补缺失的源条目，已保存配置与当前使用源不被覆盖，
+ *  用户删掉的条目在同版本内不复活。 */
+object ConfigSeed {
+    const val LOCAL_URL = "local:config_seed.json"
+    fun ensure(context: Context, store: Store) {
+        val text = runCatching {
+            context.assets.open("config_seed.json").bufferedReader(Charsets.UTF_8).readText()
+        }.getOrNull() ?: return
+        val version = runCatching {
+            context.assets.open("config_seed_version.txt").bufferedReader(Charsets.UTF_8)
+                .readText().trim().toInt()
+        }.getOrDefault(1)
+        if (version <= store.configSeedVersion) return
+        runCatching {
+            val parsed = ConfigParser.parse(LOCAL_URL, text)
+            if (parsed.sites.isEmpty() && parsed.lives.isEmpty()) return
+            java.io.File(context.filesDir, "config_seed.json")
+                .writeText(text, Charsets.UTF_8)
+            val name = runCatching {
+                context.assets.open("config_seed_name.txt").bufferedReader(Charsets.UTF_8)
+                    .readText().trim()
+            }.getOrDefault("").ifBlank { parsed.name.ifBlank { "内置配置" } }
+            if (store.sourceEntries.none { it.url == LOCAL_URL }) {
+                store.sourceEntries = (store.sourceEntries +
+                    SourceEntry(name, LOCAL_URL, false))
+                    .sortedWith(compareByDescending<SourceEntry> { it.multi })
+            }
+            if (store.activeConfigUrl.isBlank()) {
+                store.activeConfigUrl = LOCAL_URL
+                store.configUrls = (listOf(LOCAL_URL) + store.configUrls).distinct()
+            }
+            // 配置里的直播源同步进直播源列表，只补缺失、不覆盖已保存
+            val removed = store.removedLiveSources()
+            val missing = parsed.lives
+                .filter { it.url !in removed &&
+                    store.liveEntries.none { e -> e.url == it.url } }
+                .map { LiveEntry(it.name, it.url, it.epg) }
+            if (missing.isNotEmpty())
+                store.liveEntries = (store.liveEntries + missing).distinctBy { it.url }
+            store.configSeedVersion = version
+        }
+    }
+
+    /** 读取本机配置种子原文（local: 地址），供导入/检测共用 */
+    fun readLocal(context: Context, url: String): String {
+        val f = java.io.File(context.filesDir, url.removePrefix("local:"))
+        if (!f.exists()) throw IllegalStateException("本机配置不存在")
+        return f.readText(Charsets.UTF_8)
+    }
+}
+
+/** 可选源清单种子：assets/source_seed.txt 一行一条「名称<TAB>地址<TAB>多仓1/0」，
+ *  自动补进已保存源列表。公开构建不带种子文件，什么都不预置。
+ *  版本号 assets/source_seed_version.txt，同版本删掉不复活。 */
+object SourceSeed {
+    fun ensure(context: Context, store: Store) {
+        val text = runCatching {
+            context.assets.open("source_seed.txt").bufferedReader(Charsets.UTF_8).readText()
+        }.getOrNull() ?: return
+        val version = runCatching {
+            context.assets.open("source_seed_version.txt").bufferedReader(Charsets.UTF_8)
+                .readText().trim().toInt()
+        }.getOrDefault(1)
+        if (version <= store.sourceSeedVersion) return
+        runCatching {
+            val seeded = text.lineSequence().mapNotNull { line ->
+                val p = line.trim().split("\t")
+                if (p.size < 2 || !p[1].trim().startsWith("http")) null
+                else if (AdultFilter.isAdult(p[0], p[1])) null
+                else SourceEntry(p[0].trim(), p[1].trim(), p.getOrNull(2)?.trim() == "1")
+            }.toList()
+            val missing = seeded.filter { s ->
+                store.sourceEntries.none { it.url == s.url } }
+            if (missing.isNotEmpty()) {
+                store.sourceEntries = (missing + store.sourceEntries)
+                    .distinctBy { it.url }
+                    .sortedWith(compareByDescending<SourceEntry> { it.multi })
+                missing.forEach { store.saveSourceHealth(it.url, 1L) }
+            }
+            store.sourceSeedVersion = version
         }
     }
 }
