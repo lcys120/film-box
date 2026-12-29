@@ -67,15 +67,15 @@ object SiteEngine {
     private fun <T> call(site: Site, spider: String, what: String, f: () -> Pair<T, T>): T =
         if (isJar(site)) f().second else f().first
 
-    fun parseResult(raw: String): Pair<List<Category>, List<Vod>> {
+    fun parseResult(raw: String, base: String = ""): Pair<List<Category>, List<Vod>> {
         val text = raw.trim()
         if (text.isBlank()) return emptyList<Category>() to emptyList()
         val json = JSONObject(ConfigParser.stripComments(text).trimStart('﻿'))
-        return CmsApi.parseList(json)
+        return CmsApi.parseList(json, base)
     }
 
-    fun parseDetail(raw: String): Vod {
-        val (_, vods) = parseResult(raw)
+    fun parseDetail(raw: String, base: String = ""): Vod {
+        val (_, vods) = parseResult(raw, base)
         return vods.firstOrNull() ?: throw IllegalStateException("详情为空")
     }
 }
@@ -331,9 +331,9 @@ object JsEngine {
     fun home(site: Site): Pair<List<Category>, List<Vod>> = withSession(site) { s ->
         when {
             hasApi(s, "home") -> {
-                val home = SiteEngine.parseResult(s.str("__api.home(false)"))
+                val home = SiteEngine.parseResult(s.str("__api.home(false)"), site.api)
                 val vods = if (home.second.isEmpty() && hasApi(s, "homeVod"))
-                    SiteEngine.parseResult(s.str("__api.homeVod()")).second else home.second
+                    SiteEngine.parseResult(s.str("__api.homeVod()"), site.api).second else home.second
                 home.first to vods
             }
             else -> DrpyRule.home(site, ruleJson(s) ?: throw IllegalStateException("JS 站点没有可调用的 home/rule"))
@@ -343,20 +343,20 @@ object JsEngine {
     fun category(site: Site, typeId: String, page: Int): List<Vod> = withSession(site) { s ->
         if (hasApi(s, "category"))
             SiteEngine.parseResult(
-                s.str("__api.category(${JSONObject.quote(typeId)}, $page, false, {})")
+                s.str("__api.category(${JSONObject.quote(typeId)}, $page, false, {})"), site.api
             ).second
         else DrpyRule.category(site, ruleJson(s) ?: throw IllegalStateException("JS 站点不支持分类"), typeId, page)
     }
 
     fun detail(site: Site, vodId: String): Vod = withSession(site) { s ->
         if (hasApi(s, "detail"))
-            SiteEngine.parseDetail(s.str("__api.detail(${JSONObject.quote(vodId)})"))
+            SiteEngine.parseDetail(s.str("__api.detail(${JSONObject.quote(vodId)})"), site.api)
         else DrpyRule.detail(site, ruleJson(s) ?: throw IllegalStateException("JS 站点不支持详情"), vodId)
     }
 
     fun search(site: Site, keyword: String): List<Vod> = withSession(site) { s ->
         if (hasApi(s, "search"))
-            SiteEngine.parseResult(s.str("__api.search(${JSONObject.quote(keyword)}, false)")).second
+            SiteEngine.parseResult(s.str("__api.search(${JSONObject.quote(keyword)}, false)"), site.api).second
         else DrpyRule.search(site, ruleJson(s) ?: return@withSession emptyList(), keyword)
     }
 
@@ -399,7 +399,8 @@ object JsEngine {
 object DrpyRule {
     private fun host(rule: JSONObject): String = rule.optString("host").trim().trimEnd('/')
     private fun abs(rule: JSONObject, u: String): String {
-        val t = u.trim()
+        val t = u.trim().replace("&amp;", "&")
+        if (t.startsWith("//")) return "https:$t"
         if (t.startsWith("http")) return t
         val h = host(rule)
         return runCatching { URL(URL("$h/"), t).toString() }.getOrDefault(h + t)
@@ -438,7 +439,8 @@ object DrpyRule {
                 .ifBlank { e.select("a").firstOrNull()?.attr("href").orEmpty() }
             Vod(
                 id = link, name = name,
-                pic = abs(rule, field(e, parts.getOrNull(2).orEmpty())),
+                pic = CmsApi.normalizeUrl(abs(rule, field(e, parts.getOrNull(2).orEmpty())), host(rule)),
+                picReferer = CmsApi.originOf(host(rule)).let { if (it.isBlank()) "" else "$it/" },
                 remarks = field(e, parts.getOrNull(3).orEmpty())
             )
         }
@@ -592,23 +594,23 @@ object JarEngine {
     }
 
     fun home(site: Site, spiderUrl: String): Pair<List<Category>, List<Vod>> {
-        val home = SiteEngine.parseResult(call(site, spiderUrl, "homeContent", false))
+        val home = SiteEngine.parseResult(call(site, spiderUrl, "homeContent", false), site.api)
         val vods = if (home.second.isEmpty()) runCatching {
-            SiteEngine.parseResult(call(site, spiderUrl, "homeVideoContent")).second
+            SiteEngine.parseResult(call(site, spiderUrl, "homeVideoContent"), site.api).second
         }.getOrDefault(emptyList()) else home.second
         return home.first to vods
     }
 
     fun category(site: Site, spiderUrl: String, typeId: String, page: Int): List<Vod> =
         SiteEngine.parseResult(
-            call(site, spiderUrl, "categoryContent", typeId, page.toString(), false, HashMap<String, String>())
+            call(site, spiderUrl, "categoryContent", typeId, page.toString(), false, HashMap<String, String>()), site.api
         ).second
 
     fun detail(site: Site, spiderUrl: String, vodId: String): Vod =
-        SiteEngine.parseDetail(call(site, spiderUrl, "detailContent", listOf(vodId)))
+        SiteEngine.parseDetail(call(site, spiderUrl, "detailContent", listOf(vodId)), site.api)
 
     fun search(site: Site, spiderUrl: String, keyword: String): List<Vod> =
-        SiteEngine.parseResult(call(site, spiderUrl, "searchContent", keyword, false)).second
+        SiteEngine.parseResult(call(site, spiderUrl, "searchContent", keyword, false), site.api).second
 
     fun play(site: Site, spiderUrl: String, flag: String, id: String): Pair<String, Map<String, String>> {
         val raw = call(site, spiderUrl, "playerContent", flag, id, emptyList<String>())

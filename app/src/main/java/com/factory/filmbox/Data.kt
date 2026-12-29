@@ -67,7 +67,9 @@ data class Vod(
     val content: String = "",
     val playFrom: String = "",
     val playUrl: String = "",
-    val score: String = ""
+    val score: String = "",
+    /** 海报防盗链 Referer（站点或字段里 @Referer= 指定的），取图时优先带 */
+    val picReferer: String = ""
 ) {
     /** Episodes grouped by playback line: line name -> [(episode name, url)] */
     fun episodeLines(): List<Pair<String, List<Pair<String, String>>>> {
@@ -343,34 +345,71 @@ object CmsApi {
         return JSONObject(ConfigParser.stripComments(raw).trim().trimStart('﻿'))
     }
 
+    /** 站点源地址（协议+域名+端口），海报防盗链 Referer 与相对路径拼接都用它 */
+    fun originOf(u: String): String = runCatching {
+        val x = URL(u.trim())
+        x.protocol + "://" + x.host + if (x.port > 0) ":${x.port}" else ""
+    }.getOrDefault("")
+
+    /** 海报字段可能带 @Referer=xxx 后缀，拆出地址与 Referer */
+    fun splitPicReferer(raw: String): Pair<String, String> {
+        val m = Regex("""(?i)@referer=([^\s|#]+)""").find(raw) ?: return raw to ""
+        return raw.removeRange(m.range).trim() to m.groupValues[1].trim()
+    }
+
     fun normalizeUrl(u: String, base: String = ""): String {
-        var s = u.trim().replace("\\/", "/").trim('"', '\'')
+        var s = splitPicReferer(u.trim()).first
+            .replace("\\/", "/").replace("&amp;", "&").trim('"', '\'')
         // 有的站点海报字段塞多个地址（#或|分隔），只取第一个
         if (s.contains("#http")) s = s.substringBefore("#http")
         if (s.contains("|http")) s = s.substringBefore("|http")
         s = s.trim()
-        if (s.isBlank() || s.startsWith("data:")) return ""
+        if (s.isBlank() || s.startsWith("data:") ||
+            s.lowercase() in setOf("null", "none", "0", "-")) return ""
         // 地址里的空格/中文不编码请求会直接失败，逐字百分号编码
         s = buildString { for (ch in s) {
             if (ch.code > 127 || ch == ' ') append(ch.toString().toByteArray(Charsets.UTF_8)
-                .joinToString("") { "%%%02X".format(it) }) else append(ch) } }
+                .joinToString("") { "%%%02X".format(it.toInt() and 0xFF) }) else append(ch) } }
         if (s.startsWith("//")) s = "https:$s"
         if (s.startsWith("http")) return s
-        if (base.startsWith("http"))
+        if (base.startsWith("http")) {
+            // CMS 相对海报（/upload/... 或 upload/...）挂在站点根目录下，
+            // 不能按 api.php/provide/vod/ 的路径拼，否则必然 404
+            val origin = originOf(base)
+            if (origin.isNotBlank()) return origin + "/" + s.trimStart('/')
             return runCatching { URL(URL(base), s).toString() }.getOrDefault(s)
+        }
         return s
     }
 
+    private fun fieldText(v: Any?): String = when (v) {
+        null, JSONObject.NULL -> ""
+        is JSONObject -> listOf("url", "src", "pic", "href")
+            .firstNotNullOfOrNull { fieldText(v.opt(it)).takeIf { s -> s.isNotBlank() } } ?: ""
+        is JSONArray -> (0 until v.length())
+            .firstNotNullOfOrNull { fieldText(v.opt(it)).takeIf { s -> s.isNotBlank() } } ?: ""
+        else -> v.toString().trim()
+            .takeIf { it.isNotBlank() && it.lowercase() !in setOf("null", "none") } ?: ""
+    }
+
     private fun firstField(o: JSONObject, vararg keys: String): String =
-        keys.firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotBlank() } }
+        keys.firstNotNullOfOrNull { fieldText(o.opt(it)).takeIf { v -> v.isNotBlank() } }
             ?: ""
 
-    private fun parseVod(o: JSONObject, base: String = ""): Vod = Vod(
+    /** 各 CMS/爬虫海报字段名全兼容：列表接口常不给图，详情接口字段名还各不相同 */
+    private val PIC_KEYS = arrayOf(
+        "vod_pic", "pic", "cover", "vod_pic_slide", "img", "image", "poster",
+        "vod_poster", "thumb", "thumbnail", "pic_url", "vod_pic_thumb",
+        "vod_thumb", "vod_img", "vod_cover", "slide_pic", "pic_slide",
+        "logo", "icon", "vod_pic_url", "picture")
+
+    private fun parseVod(o: JSONObject, base: String = ""): Vod {
+        val (picRaw, picRef) = splitPicReferer(firstField(o, *PIC_KEYS))
+        return Vod(
         id = firstField(o, "vod_id", "id"),
         name = firstField(o, "vod_name", "name", "title"),
-        pic = normalizeUrl(
-            firstField(o, "vod_pic", "pic", "cover", "vod_pic_slide", "img",
-                "image", "poster", "vod_poster", "thumb"), base),
+        pic = normalizeUrl(picRaw, base),
+        picReferer = picRef.ifBlank { originOf(base).let { if (it.isBlank()) "" else "$it/" } },
         remarks = o.optString("vod_remarks").trim(),
         year = o.optString("vod_year").trim(),
         area = o.optString("vod_area").trim(),
@@ -381,7 +420,8 @@ object CmsApi {
         playFrom = firstField(o, "vod_play_from", "play_from"),
         playUrl = firstField(o, "vod_play_url", "play_url"),
         score = firstField(o, "vod_score", "score", "vod_douban_score")
-    )
+        )
+    }
 
     fun parseList(json: JSONObject, base: String = ""): Pair<List<Category>, List<Vod>> {
         val cats = buildList {
@@ -403,43 +443,119 @@ object CmsApi {
         return cats to vods
     }
 
-    /** Home: categories + latest list. */
-    fun home(site: Site, spider: String = ""): Pair<List<Category>, List<Vod>> = when (site.type) {
-        1 -> parseList(fetchJson(site, mapOf("ac" to "list", "pg" to "1")), site.api)
-        0 -> XmlCms.home(site)
-        3 -> SiteEngine.home(site, spider)
-        else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
+    /**
+     * 列表补图（海报修复核心）：CMS 的 ac=list 列表接口通常只给
+     * vod_id/vod_name/remarks，根本不给 vod_pic，只有 ac=detail/videolist
+     * 才给海报——所以旧版首页全空白、点进详情却有图。
+     * 这里对无图条目按 id 批量查详情（每批 20 个 id 一次请求）把海报
+     * 回填进列表，并持久缓存，下次进首页直接命中、不用再查。
+     * 补图失败不拖垮列表：原样返回，详情页仍可看图。
+     */
+    fun enrichPics(site: Site, vods: List<Vod>, spider: String = ""): List<Vod> {
+        if (vods.isEmpty() || vods.all { it.pic.isNotBlank() }) return vods
+        return runCatching {
+            var result = vods.map { v ->
+                if (v.pic.isNotBlank() || v.id.isBlank()) v
+                else PicCache.get(site, v.id)?.let { v.copy(pic = it) } ?: v
+            }
+            val missing = result.filter { it.pic.isBlank() && it.id.isNotBlank() }
+            if (missing.isEmpty()) return@runCatching result
+            val details = mutableMapOf<String, Vod>()
+            when (site.type) {
+                1 -> for (chunk in missing.chunked(20)) {
+                    val ids = chunk.joinToString(",") { it.id }
+                    var got = runCatching {
+                        parseList(fetchJson(site, mapOf("ac" to "detail", "ids" to ids)), site.api).second
+                    }.getOrDefault(emptyList())
+                    if (got.none { it.pic.isNotBlank() }) got = runCatching {
+                        parseList(fetchJson(site, mapOf("ac" to "videolist", "ids" to ids)), site.api).second
+                    }.getOrDefault(emptyList())
+                    got.forEach { details[it.id] = it }
+                }
+                0 -> for (chunk in missing.chunked(20)) {
+                    XmlCms.videolist(site, chunk.joinToString(",") { it.id })
+                        .forEach { details[it.id] = it }
+                }
+                3 -> {
+                    val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+                    try {
+                        missing.take(30).map { v ->
+                            pool.submit<Vod?> {
+                                runCatching { SiteEngine.detail(site, spider, v.id) }.getOrNull()
+                            }
+                        }.forEach { f ->
+                            runCatching { f.get(20, java.util.concurrent.TimeUnit.SECONDS) }
+                                .getOrNull()?.let { details[it.id] = it }
+                        }
+                    } finally { pool.shutdownNow() }
+                }
+            }
+            result = result.map { v ->
+                val d = details[v.id] ?: return@map v
+                if (d.pic.isNotBlank()) PicCache.put(site, v.id, d.pic)
+                v.copy(
+                    pic = v.pic.ifBlank { d.pic },
+                    picReferer = v.picReferer.ifBlank { d.picReferer },
+                    year = v.year.ifBlank { d.year },
+                    area = v.area.ifBlank { d.area },
+                    typeName = v.typeName.ifBlank { d.typeName },
+                    score = v.score.ifBlank { d.score })
+            }
+            result
+        }.getOrDefault(vods)
     }
 
-    fun category(site: Site, typeId: String, page: Int, spider: String = ""): List<Vod> = when (site.type) {
-        1 -> parseList(
-            fetchJson(site, mapOf("ac" to "list", "t" to typeId, "pg" to page.toString())),
-            site.api
-        ).second
-        0 -> XmlCms.category(site, typeId, page)
-        3 -> SiteEngine.category(site, spider, typeId, page)
-        else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
-    }
-
-    fun detail(site: Site, vodId: String, spider: String = ""): Vod = when (site.type) {
-        1 -> parseList(fetchJson(site, mapOf("ac" to "detail", "ids" to vodId)), site.api).second
-            .firstOrNull() ?: throw IllegalStateException("详情为空")
-        0 -> XmlCms.detail(site, vodId)
-        3 -> SiteEngine.detail(site, spider, vodId)
-        else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
-    }
-
-    fun search(site: Site, keyword: String, spider: String = ""): List<Vod> = when (site.type) {
-        1 -> {
-            val byDetail = runCatching {
-                parseList(fetchJson(site, mapOf("ac" to "detail", "wd" to keyword)), site.api).second
-            }.getOrDefault(emptyList())
-            if (byDetail.isNotEmpty()) byDetail
-            else parseList(fetchJson(site, mapOf("ac" to "list", "wd" to keyword)), site.api).second
+    /** Home: categories + latest list (列表无图时自动批量补详情图回填). */
+    fun home(site: Site, spider: String = "", enrich: Boolean = true): Pair<List<Category>, List<Vod>> {
+        val (cats, vods) = when (site.type) {
+            1 -> parseList(fetchJson(site, mapOf("ac" to "list", "pg" to "1")), site.api)
+            0 -> XmlCms.home(site)
+            3 -> SiteEngine.home(site, spider)
+            else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
         }
-        0 -> XmlCms.search(site, keyword)
-        3 -> SiteEngine.search(site, spider, keyword)
-        else -> emptyList()
+        return cats to if (enrich) enrichPics(site, vods, spider) else vods
+    }
+
+    fun category(site: Site, typeId: String, page: Int, spider: String = ""): List<Vod> {
+        val vods = when (site.type) {
+            1 -> parseList(
+                fetchJson(site, mapOf("ac" to "list", "t" to typeId, "pg" to page.toString())),
+                site.api
+            ).second
+            0 -> XmlCms.category(site, typeId, page)
+            3 -> SiteEngine.category(site, spider, typeId, page)
+            else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
+        }
+        return enrichPics(site, vods, spider)
+    }
+
+    fun detail(site: Site, vodId: String, spider: String = ""): Vod {
+        val vod = when (site.type) {
+            1 -> parseList(fetchJson(site, mapOf("ac" to "detail", "ids" to vodId)), site.api).second
+                .firstOrNull() ?: throw IllegalStateException("详情为空")
+            0 -> XmlCms.detail(site, vodId)
+            3 -> SiteEngine.detail(site, spider, vodId)
+            else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
+        }
+        // 详情图与首页共用同一地址并缓存：详情能显的图，首页回填同一张
+        if (vod.pic.isNotBlank()) PicCache.put(site, vodId, vod.pic)
+        return vod
+    }
+
+    fun search(site: Site, keyword: String, spider: String = ""): List<Vod> {
+        val vods = when (site.type) {
+            1 -> {
+                val byDetail = runCatching {
+                    parseList(fetchJson(site, mapOf("ac" to "detail", "wd" to keyword)), site.api).second
+                }.getOrDefault(emptyList())
+                if (byDetail.isNotEmpty()) byDetail
+                else parseList(fetchJson(site, mapOf("ac" to "list", "wd" to keyword)), site.api).second
+            }
+            0 -> XmlCms.search(site, keyword)
+            3 -> SiteEngine.search(site, spider, keyword)
+            else -> emptyList()
+        }
+        return enrichPics(site, vods, spider)
     }
 
     fun defaultHeaders(site: Site): Map<String, String> {
@@ -510,7 +626,7 @@ object XmlCms {
         Regex("""$name\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
             .find(block)?.groupValues?.get(1)?.trim() ?: ""
 
-    private fun parse(raw: String): Pair<List<Category>, List<Vod>> {
+    private fun parse(raw: String, base: String = ""): Pair<List<Category>, List<Vod>> {
         val cats = Regex("<ty\\s+([^>]*)>([^<]*)</ty>", RegexOption.IGNORE_CASE)
             .findAll(raw).map {
                 Category(attr(it.groupValues[1], "id"), it.groupValues[2].trim())
@@ -525,7 +641,11 @@ object XmlCms {
                 Vod(
                     id = tag(b, "id"),
                     name = tag(b, "name"),
-                    pic = CmsApi.normalizeUrl(tag(b, "pic").ifBlank { tag(b, "cover") }.ifBlank { tag(b, "img") }),
+                    pic = CmsApi.normalizeUrl(
+                        listOf("pic", "cover", "img", "poster", "thumb", "pic_url")
+                            .firstNotNullOfOrNull { tag(b, it).takeIf { s -> s.isNotBlank() } } ?: "",
+                        base),
+                    picReferer = CmsApi.originOf(base).let { if (it.isBlank()) "" else "$it/" },
                     remarks = tag(b, "note"),
                     year = tag(b, "year"),
                     area = tag(b, "area"),
@@ -547,7 +667,7 @@ object XmlCms {
         val qs = params.entries.joinToString("&") {
             "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}"
         }
-        return parse(Http.get(base + sep + qs))
+        return parse(Http.get(base + sep + qs), site.api)
     }
 
     fun home(site: Site) = fetch(site, mapOf("ac" to "list", "pg" to "1"))
@@ -560,6 +680,32 @@ object XmlCms {
 
     fun search(site: Site, keyword: String): List<Vod> =
         fetch(site, mapOf("ac" to "list", "wd" to keyword)).second
+
+    /** 批量详情（补图用）：XML 的 videolist 带 pic 字段 */
+    fun videolist(site: Site, ids: String): List<Vod> = runCatching {
+        fetch(site, mapOf("ac" to "videolist", "ids" to ids)).second
+    }.getOrDefault(emptyList())
+}
+
+/** 海报地址持久缓存：站点+片 id -> 海报地址，补过一次图以后首页直接出图 */
+object PicCache {
+    private fun prefs() = SiteEngine.appContext
+        ?.getSharedPreferences("filmbox_pics", Context.MODE_PRIVATE)
+    private fun key(site: Site, vodId: String): String {
+        val h = java.security.MessageDigest.getInstance("MD5")
+            .digest(site.api.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        return "$h|$vodId"
+    }
+    fun get(site: Site, vodId: String): String? =
+        runCatching { prefs()?.getString(key(site, vodId), null) }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+    fun put(site: Site, vodId: String, pic: String) {
+        runCatching {
+            val p = prefs() ?: return
+            if (p.all.size > 4000) p.edit().clear().apply()
+            p.edit().putString(key(site, vodId), pic).apply()
+        }
+    }
 }
 
 object LiveParser {

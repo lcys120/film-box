@@ -173,6 +173,10 @@ fun posterMinDp(isTv: Boolean): androidx.compose.ui.unit.Dp {
     }
 }
 
+/** 站点 Referer：海报图床防盗链认站点域名，取图时带上 */
+fun siteReferer(site: Site?): String =
+    site?.api?.let { CmsApi.originOf(it) }?.takeIf { it.isNotBlank() }?.plus("/") ?: ""
+
 @Composable
 fun FilmBoxRoot(isTv: Boolean) {
     val context = LocalContext.current
@@ -715,14 +719,18 @@ fun Chip(text: String, selected: Boolean = false, onClick: () -> Unit) {
     }
 }
 
-/** 海报缓存：内存 LRU + 磁盘缓存 + 并发限流 + 同图去重 + 缩略图解码 + 失败换协议重试。
- *  返回首页/详情时命中缓存秒显，不再一片空白慢慢加载。 */
+/** 海报缓存：内存 LRU + 磁盘缓存 + 并发限流 + 同图去重 + 缩略图解码。
+ *  取图多策略：站点 Referer（防盗链图床认这个）-> 图床 Referer -> 无 Referer
+ *  -> 换 http/https；每种策略都验图片魔数，防盗链返回的 200 HTML 拦截页
+ *  不算成功、继续换策略（旧版首个 200 就收，拦截页解码失败整图报废）。
+ *  加载跑在自己的作用域里，海报滚出屏幕取消等待不会杀掉共享加载，
+ *  下次滚回来直接命中缓存，不闪不重载。 */
 object PosterCache {
     private val mem = object : android.util.LruCache<String, android.graphics.Bitmap>(
         (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceIn(8 * 1024, 64 * 1024)) {
         override fun sizeOf(key: String, value: android.graphics.Bitmap) = value.byteCount / 1024
     }
-    private val inflight = ConcurrentHashMap<String, CompletableDeferred<android.graphics.Bitmap?>>()
+    private val inflight = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<android.graphics.Bitmap?>>()
     private val gate = Semaphore(12)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var cacheDir: File? = null
@@ -737,40 +745,59 @@ object PosterCache {
     private fun diskFile(url: String): File? {
         val dir = cacheDir ?: return null
         val hash = MessageDigest.getInstance("MD5").digest(url.toByteArray())
-            .joinToString("") { "%02x".format(it) }
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
         return File(dir, hash)
     }
     private fun decodeSampled(bytes: ByteArray): android.graphics.Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         var sample = 1
         while (bounds.outWidth / (sample * 2) >= 360 && bounds.outHeight / (sample * 2) >= 480) sample *= 2
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
             BitmapFactory.Options().apply { inSampleSize = sample })
     }
-    /** 单次请求：跟随最多3次重定向，失败立即返回原因，不原地重试堵队列 */
+    /** 图片魔数校验：jpg/png/webp/gif/bmp/avif/heic，HTML 拦截页过不了 */
+    private fun isImageBytes(b: ByteArray): Boolean {
+        if (b.size < 12) return false
+        fun s(from: Int, len: Int) = String(b, from, len, Charsets.US_ASCII)
+        return (b[0] == 0xFF.toByte() && b[1] == 0xD8.toByte()) ||          // jpg
+            s(0, 8) == "\u0089PNG\r\n\u001A\n" ||                              // png
+            (s(0, 4) == "RIFF" && s(8, 4) == "WEBP") ||                       // webp
+            s(0, 4) == "GIF8" || (b[0] == 'B'.code.toByte() && b[1] == 'M'.code.toByte()) ||
+            s(4, 4) == "ftyp"                                                  // avif/heic
+    }
+    /** 单次请求：跟随最多 5 次重定向，返回的不是图片也算失败、让上层换策略 */
     private fun fetchOnce(startUrl: String, referer: String?): Pair<ByteArray?, String> {
         var current = startUrl
-        repeat(4) {
+        repeat(6) {
             try {
                 val conn = URL(current).openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 4000; conn.readTimeout = 5000
+                conn.connectTimeout = 6000; conn.readTimeout = 8000
                 conn.instanceFollowRedirects = false
                 conn.setRequestProperty("User-Agent",
-                    "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
-                conn.setRequestProperty("Accept", "image/*,*/*;q=0.8")
-                if (referer != null) conn.setRequestProperty("Referer", referer)
+                    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+                conn.setRequestProperty("Accept",
+                    "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
+                if (!referer.isNullOrBlank()) conn.setRequestProperty("Referer", referer)
                 val code = conn.responseCode
                 when {
-                    code in 301..308 -> {
+                    code in listOf(301, 302, 303, 307, 308) -> {
                         val loc = conn.getHeaderField("Location"); conn.disconnect()
                         if (loc.isNullOrBlank()) return null to "重定向无地址($code)"
-                        current = URL(URL(current), loc).toString()
+                        current = CmsApi.normalizeUrl(
+                            URL(URL(current), loc.replace("&amp;", "&")).toString())
                     }
                     code in 200..299 -> {
                         val bytes = conn.inputStream.use { it.readBytes() }
                         conn.disconnect()
-                        return if (bytes.isNotEmpty()) bytes to "" else null to "返回空内容"
+                        return when {
+                            bytes.isEmpty() -> null to "返回空内容"
+                            isImageBytes(bytes) -> bytes to ""
+                            else -> null to "被防盗链拦截（返回的不是图片）"
+                        }
                     }
                     else -> { conn.disconnect(); return null to "HTTP $code" }
                 }
@@ -781,52 +808,62 @@ object PosterCache {
         return null to "重定向太多"
     }
 
-    /** 多策略依次试：带图床Referer直连 -> 无Referer -> 换http/https协议。每种只试一次快速失败 */
-    private fun fetch(url: String): Pair<ByteArray?, String> {
-        val hostReferer = runCatching { val u = URL(url); "${u.protocol}://${u.host}/" }.getOrNull()
+    /** 多策略依次试，成功率优先：站点 Referer 最先（图床防盗链认站点域名） */
+    private fun fetch(url: String, siteReferer: String): Pair<ByteArray?, String> {
+        val hostReferer = CmsApi.originOf(url).let { if (it.isBlank()) null else "$it/" }
         val swapped = if (url.startsWith("https://")) "http://" + url.removePrefix("https://")
             else "https://" + url.removePrefix("http://")
-        val strategies = listOf(url to hostReferer, url to null, swapped to hostReferer)
+        val strategies = listOf(
+            url to siteReferer.takeIf { it.isNotBlank() },
+            url to hostReferer,
+            url to null,
+            swapped to siteReferer.takeIf { it.isNotBlank() },
+            swapped to null
+        ).distinct()
         var reason = ""
         for ((u, ref) in strategies) {
             val (bytes, err) = fetchOnce(u, ref)
             if (bytes != null) return bytes to ""
             reason = err
-            // 404/403 换策略还有机会；超时也快速换，不堵后面海报
         }
         return null to reason
     }
-    suspend fun load(context: Context, rawUrl: String, force: Boolean = false): android.graphics.Bitmap? {
+
+    suspend fun load(context: Context, rawUrl: String, force: Boolean = false,
+                     referer: String = ""): android.graphics.Bitmap? {
         init(context)
-        val url = CmsApi.normalizeUrl(rawUrl)
+        val (clean, embeddedRef) = CmsApi.splitPicReferer(rawUrl)
+        val url = CmsApi.normalizeUrl(clean)
         if (!url.startsWith("http")) {
             lastError[rawUrl] = if (url.isBlank()) "站点没给海报地址" else "海报地址不完整：$url"
             return null
         }
         if (!force) mem.get(url)?.let { return it }
-        val deferred = CompletableDeferred<android.graphics.Bitmap?>()
-        val existing = inflight.putIfAbsent(url, deferred)
-        if (existing != null) return existing.await()
-        try {
-            val bmp = withContext(Dispatchers.IO) {
+        val siteRef = referer.ifBlank { embeddedRef }
+        // 共享加载跑在缓存自己的作用域：单个海报滚出屏幕取消等待，
+        // 不会把同图其他等待者和已下载进度一起杀掉
+        val task = scope.async {
+            try {
                 gate.withPermit {
-                    mem.get(url)?.let { return@withPermit it }
+                    if (!force) mem.get(url)?.let { return@withPermit it }
                     val file = diskFile(url)
-                    val cached = if (force) null else file?.takeIf { it.exists() && it.length() > 0 }
-                        ?.let { runCatching { decodeSampled(it.readBytes()) }.getOrNull() }
-                    if (cached != null) { mem.put(url, cached); return@withPermit cached }
+                    if (!force && file != null && file.exists() && file.length() > 0) {
+                        val cached = runCatching { decodeSampled(file.readBytes()) }.getOrNull()
+                        if (cached != null) { mem.put(url, cached); return@withPermit cached }
+                        runCatching { file.delete() } // 毒缓存（旧版存的拦截页）删掉重下
+                    }
                     if (force) runCatching { file?.delete() }
-                    val (bytes, err) = if (!force && cached != null) null to "" else fetch(url)
+                    val (bytes, err) = fetch(url, siteRef)
                     val decoded = bytes?.let { decodeSampled(it) }
                     if (decoded == null) lastError[url] =
-                        if (bytes != null) "下载到了但不是可显示的图片（可能被防盗链拦截）" else err
+                        if (bytes != null) "下载到了但解码失败（格式不支持）" else err
                     else lastError.remove(url)
                     if (decoded != null && bytes != null) {
                         mem.put(url, decoded)
                         runCatching { file?.writeBytes(bytes) }
-                        // 磁盘缓存封顶约 120MB，超了删最旧
                         runCatching {
-                            val files = cacheDir?.listFiles()?.sortedBy { it.lastModified() } ?: emptyList()
+                            val files = cacheDir?.listFiles()?.sortedBy { it.lastModified() }
+                                ?: emptyList()
                             var total = files.sumOf { it.length() }
                             for (f in files) { if (total <= 120L * 1024 * 1024) break
                                 total -= f.length(); f.delete() }
@@ -834,15 +871,16 @@ object PosterCache {
                     }
                     decoded
                 }
-            }
-            deferred.complete(bmp); return bmp
-        } catch (e: Exception) {
-            deferred.complete(null); return null
-        } finally { inflight.remove(url) }
+            } finally { inflight.remove(url) }
+        }
+        val existing = if (force) null else inflight.putIfAbsent(url, task)
+        if (existing != null) { task.cancel(); return existing.await() }
+        if (force) inflight[url] = task
+        return task.await()
     }
-    fun preload(context: Context, urls: List<String>) {
-        urls.filter { it.isNotBlank() }.distinct().take(12).forEach { u ->
-            if (peek(u) == null) scope.launch { load(context, u) }
+    fun preload(context: Context, urls: List<String>, referer: String = "") {
+        urls.filter { it.isNotBlank() }.distinct().take(18).forEach { u ->
+            if (peek(u) == null) scope.launch { load(context, u, referer = referer) }
         }
     }
 }
@@ -873,17 +911,23 @@ object ScreenCache {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Poster(url: String, modifier: Modifier = Modifier, title: String = "", onClick: () -> Unit = {}) {
+fun Poster(url: String, modifier: Modifier = Modifier, title: String = "",
+           referer: String = "", onClick: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var bitmap by remember(url) { mutableStateOf(PosterCache.peek(url)) }
     var failed by remember(url) { mutableStateOf(false) }
     var showInfo by remember(url) { mutableStateOf(false) }
-    LaunchedEffect(url) {
-        if (bitmap == null) {
-            bitmap = PosterCache.load(context, url)
+    LaunchedEffect(url, referer) {
+        if (bitmap == null && url.isNotBlank()) {
+            // 首试失败自动再试一次（弱网/图床抖动），不用用户长按重试
+            repeat(2) { attempt ->
+                bitmap = PosterCache.load(context, url, referer = referer)
+                if (bitmap != null) return@LaunchedEffect
+                if (attempt == 0) delay(1200)
+            }
             failed = bitmap == null
-        }
+        } else if (url.isBlank()) failed = true
     }
     Box(modifier.background(Brush.verticalGradient(listOf(
             MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.background)))
@@ -915,7 +959,7 @@ fun Poster(url: String, modifier: Modifier = Modifier, title: String = "", onCli
                 TextButton(onClick = {
                     showInfo = false; failed = false
                     scope.launch {
-                        bitmap = PosterCache.load(context, url, force = true)
+                        bitmap = PosterCache.load(context, url, force = true, referer = referer)
                         failed = bitmap == null
                     }
                 }) { Text("重试加载") }
@@ -941,7 +985,7 @@ fun SectionTitle(text: String, sub: String = "") {
 }
 
 @Composable
-fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
+fun VodCard(vod: Vod, isTv: Boolean, referer: String = "", onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val focusReq = remember { FocusRequester() }
     // 焦点记忆：返回首页恢复到上次停留的海报
@@ -970,7 +1014,8 @@ fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
             .padding(4.dp)
     ) {
         Box {
-            Poster(vod.pic, Modifier.fillMaxWidth().aspectRatio(0.72f).clip(RoundedCornerShape(10.dp)), vod.name, onClick)
+            Poster(vod.pic, Modifier.fillMaxWidth().aspectRatio(0.72f).clip(RoundedCornerShape(10.dp)),
+                vod.name, vod.picReferer.ifBlank { referer }, onClick)
             if (vod.remarks.isNotBlank()) {
                 Text(
                     vod.remarks, fontSize = 11.sp, color = Color.White, maxLines = 1,
@@ -996,14 +1041,14 @@ fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-fun VodGrid(vods: List<Vod>, isTv: Boolean, onVod: (Vod) -> Unit) {
+fun VodGrid(vods: List<Vod>, isTv: Boolean, referer: String = "", onVod: (Vod) -> Unit) {
     LazyVerticalGrid(
         columns = GridCells.Adaptive(posterMinDp(isTv)),
         modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        items(vods, key = { it.id + it.name }) { vod -> VodCard(vod, isTv) { onVod(vod) } }
+        items(vods, key = { it.id + it.name }) { vod -> VodCard(vod, isTv, referer) { onVod(vod) } }
     }
 }
 
@@ -1045,7 +1090,7 @@ fun HomeScreen(
                 sites.map { site ->
                     async(Dispatchers.IO) {
                         val start = System.currentTimeMillis()
-                        val ok = runCatching { CmsApi.home(site, config?.spider.orEmpty()) }.isSuccess
+                        val ok = runCatching { CmsApi.home(site, config?.spider.orEmpty(), enrich = false) }.isSuccess
                         site.key to if (ok) System.currentTimeMillis() - start else -1L
                     }
                 }.awaitAll()
@@ -1154,7 +1199,7 @@ fun HomeScreen(
         }
     }
     val homeContext = LocalContext.current
-    LaunchedEffect(homeVods) { PosterCache.preload(homeContext, homeVods.map { it.pic }) }
+    LaunchedEffect(homeVods) { PosterCache.preload(homeContext, homeVods.map { it.pic }, siteReferer(currentSite)) }
     LaunchedEffect(config?.url, hiddenKeys) {
         val site = sortedSites.firstOrNull { it.key == cachedHome?.siteKey }
             ?: sortedSites.firstOrNull { it.key == store.lastSiteKey }
@@ -1355,7 +1400,7 @@ fun HomeScreen(
                                     .clip(RoundedCornerShape(18.dp))
                                     .clickable { onVod(currentSite!!, hero) }
                             ) {
-                                Poster(hero.pic, Modifier.fillMaxSize(), hero.name) { onVod(currentSite!!, hero) }
+                                Poster(hero.pic, Modifier.fillMaxSize(), hero.name, hero.picReferer.ifBlank { siteReferer(currentSite) }) { onVod(currentSite!!, hero) }
                                 Box(Modifier.fillMaxSize().background(
                                     Brush.verticalGradient(listOf(
                                         Color.Transparent, Color(0xE6000000)))))
@@ -1403,7 +1448,7 @@ fun HomeScreen(
                             verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             items(shownVods, key = { it.id + it.name }) { vod ->
-                                VodCard(vod, isTv) { onVod(currentSite!!, vod) }
+                                VodCard(vod, isTv, siteReferer(currentSite)) { onVod(currentSite!!, vod) }
                             }
                         }
                     }
@@ -1525,7 +1570,7 @@ fun SiteHomeScreen(isTv: Boolean, site: Site, spider: String, onVod: (Vod) -> Un
             }
             vods.isEmpty() -> Text("这个分类暂时没有内容", Modifier.padding(16.dp))
             else -> {
-                Box(Modifier.weight(1f)) { VodGrid(vods, isTv, onVod) }
+                Box(Modifier.weight(1f)) { VodGrid(vods, isTv, siteReferer(site), onVod) }
                 if (selected != null) {
                     Row(
                         Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -1668,7 +1713,7 @@ fun SearchScreen(
             ) {
                 items(results, key = { it.first.key + it.second.id + it.second.name }) { (site, vod) ->
                     Column {
-                        VodCard(vod, isTv) { onVod(site, vod) }
+                        VodCard(vod, isTv, siteReferer(site)) { onVod(site, vod) }
                         Text(site.name, fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
                     }
@@ -1793,7 +1838,8 @@ fun DetailScreen(
         item {
             Row {
                 Poster(vod.pic, Modifier.width(if (isTv) 200.dp else 130.dp).aspectRatio(0.72f)
-                    .clip(RoundedCornerShape(10.dp)))
+                    .clip(RoundedCornerShape(10.dp)), vod.name,
+                    vod.picReferer.ifBlank { siteReferer(site) })
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
                     Text(vod.name, fontSize = if (isTv) 30.sp else 22.sp, fontWeight = FontWeight.Bold)
@@ -2586,7 +2632,7 @@ fun SettingsScreen(
                                 TextButton(onClick = {
                                     scope.launch {
                                         val ok = withContext(Dispatchers.IO) {
-                                            runCatching { CmsApi.home(site, config.spider) }.isSuccess
+                                            runCatching { CmsApi.home(site, config.spider, enrich = false) }.isSuccess
                                         }
                                         store.saveSiteHealth(config.url, site.key,
                                             if (ok) 1L else -1L)
