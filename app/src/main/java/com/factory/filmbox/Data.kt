@@ -447,6 +447,15 @@ object ConfigParser {
         return sb.toString()
     }
 
+    /** 配置里的相对地址（./lib/drpy2.min.js 等）按配置地址补全，否则站点全挂 */
+    fun resolve(base: String, value: String): String {
+        val v = value.trim()
+        if (v.isBlank() || v.startsWith("http") || v.startsWith("csp_") ||
+            v.startsWith("local:") || v.startsWith("asset:")) return v
+        if (!base.startsWith("http")) return v
+        return runCatching { URL(URL(base), v).toString() }.getOrDefault(v)
+    }
+
     fun parse(url: String, raw: String): BoxConfig {
         val json = JSONObject(stripComments(raw).trim().trimStart('﻿'))
         // Multi-warehouse (多仓) wrapper: {"urls":[{"name":..,"url":..},...]}
@@ -467,7 +476,7 @@ object ConfigParser {
             val arr = json.optJSONArray("sites") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val api = o.optString("api").trim()
+                val api = resolve(url, o.optString("api").trim())
                 if (api.isBlank()) continue
                 if (AdultFilter.isAdult(o.optString("name"), o.optString("key"), api)) continue
                 add(
@@ -485,10 +494,10 @@ object ConfigParser {
                         },
                         ext = when (val e = o.opt("ext")) {
                             null -> ""
-                            is String -> e
+                            is String -> resolve(url, e)
                             else -> e.toString()
                         },
-                        jar = o.optString("jar").trim()
+                        jar = resolve(url, o.optString("jar").trim())
                     )
                 )
             }
@@ -497,7 +506,7 @@ object ConfigParser {
             val arr = json.optJSONArray("lives") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val u = o.optString("url").trim()
+                val u = resolve(url, o.optString("url").trim())
                 if (u.isBlank()) continue
                 if (AdultFilter.isAdult(o.optString("name"), u)) continue
                 add(
@@ -516,7 +525,11 @@ object ConfigParser {
             sites = sites,
             lives = lives,
             wallpaper = json.optString("wallpaper").trim(),
-            spider = json.optString("spider").trim(),
+            spider = json.optString("spider").trim().let { sp ->
+                val parts = sp.split(";md5;")
+                resolve(url, parts[0].trim()) +
+                    if (parts.size > 1) ";md5;" + parts[1].trim() else ""
+            },
             parses = buildList {
                 val arr = json.optJSONArray("parses") ?: JSONArray()
                 for (i in 0 until arr.length()) {
@@ -687,12 +700,12 @@ object CmsApi {
                 3 -> {
                     val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
                     try {
-                        missing.take(30).map { v ->
+                        missing.take(12).map { v ->
                             pool.submit<Vod?> {
                                 runCatching { SiteEngine.detail(site, spider, v.id) }.getOrNull()
                             }
                         }.forEach { f ->
-                            runCatching { f.get(20, java.util.concurrent.TimeUnit.SECONDS) }
+                            runCatching { f.get(8, java.util.concurrent.TimeUnit.SECONDS) }
                                 .getOrNull()?.let { details[it.id] = it }
                         }
                     } finally { pool.shutdownNow() }
@@ -1006,6 +1019,14 @@ class Store(context: Context) {
     var configSeedVersion: Int
         get() = prefs.getInt("config_seed_version", 0)
         set(v) = prefs.edit().putInt("config_seed_version", v).apply()
+
+    /** 上次种子预置的直播/源地址（升级瘦身时只清旧种子，用户自加的不动） */
+    var seededLiveUrls: Set<String>
+        get() = prefs.getString("seeded_live_urls", "")!!.split("\n").filter { it.isNotBlank() }.toSet()
+        set(v) = prefs.edit().putString("seeded_live_urls", v.joinToString("\n")).apply()
+    var seededSourceUrls: Set<String>
+        get() = prefs.getString("seeded_source_urls", "")!!.split("\n").filter { it.isNotBlank() }.toSet()
+        set(v) = prefs.edit().putString("seeded_source_urls", v.joinToString("\n")).apply()
 
     var sourceSeedVersion: Int
         get() = prefs.getInt("source_seed_version", 0)
@@ -1561,6 +1582,17 @@ object LiveSeed {
                 }
                 if (seeded.isEmpty()) seeded.addAll(LiveListParser.parse(text))
             }
+            // 升级瘦身：旧种子里已剔除的源清掉（用户自加的不动；
+            // 老版本没记种子清单时，健康标记为种子预置值 1 的视为旧种子）
+            val newUrls = seeded.map { it.url }.toSet()
+            val oldSeeded = store.seededLiveUrls
+            val health = store.liveHealth()
+            val pruned = store.liveEntries.filter { e ->
+                e.url in newUrls || (e.url !in oldSeeded &&
+                    !(oldSeeded.isEmpty() && health[e.url] == 1L))
+            }
+            if (pruned.size != store.liveEntries.size) store.liveEntries = pruned
+            store.seededLiveUrls = newUrls
             // 只补缺失的源；被自动清理删掉的整源不复活
             val removed = store.removedLiveSources()
             val missing = seeded.filter { s ->
@@ -1610,7 +1642,9 @@ object ConfigSeed {
                     SourceEntry(name, LOCAL_URL, false))
                     .sortedWith(compareByDescending<SourceEntry> { it.multi })
             }
-            if (store.activeConfigUrl.isBlank()) {
+            // 升级瘦身：种子配置更新后切到新版融合配置，清旧站点的隐藏/健康记录
+            store.pruneHiddenSites { it.configUrl != LOCAL_URL }
+            if (store.activeConfigUrl.isBlank() || store.activeConfigUrl == LOCAL_URL) {
                 store.activeConfigUrl = LOCAL_URL
                 store.configUrls = (listOf(LOCAL_URL) + store.configUrls).distinct()
             }
@@ -1654,6 +1688,15 @@ object SourceSeed {
                 else if (AdultFilter.isAdult(p[0], p[1])) null
                 else SourceEntry(p[0].trim(), p[1].trim(), p.getOrNull(2)?.trim() == "1")
             }.toList()
+            val newUrls = seeded.map { it.url }.toSet()
+            val oldSeeded = store.seededSourceUrls
+            val health = store.sourceHealth()
+            val pruned = store.sourceEntries.filter { e ->
+                e.url in newUrls || e.url == ConfigSeed.LOCAL_URL ||
+                    (e.url !in oldSeeded && !(oldSeeded.isEmpty() && health[e.url] == 1L))
+            }
+            if (pruned.size != store.sourceEntries.size) store.sourceEntries = pruned
+            store.seededSourceUrls = newUrls
             val missing = seeded.filter { s ->
                 store.sourceEntries.none { it.url == s.url } }
             if (missing.isNotEmpty()) {

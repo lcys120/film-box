@@ -45,7 +45,7 @@ object SiteEngine {
     }
 
     fun home(site: Site, spider: String): Pair<List<Category>, List<Vod>> =
-        call(site, spider, "home") { JsEngine.home(site) to JarEngine.home(site, spider) }
+        if (isJar(site)) JarEngine.home(site, spider) else JsEngine.home(site)
 
     fun category(site: Site, spider: String, typeId: String, page: Int): List<Vod> =
         if (isJar(site)) JarEngine.category(site, spider, typeId, page)
@@ -63,9 +63,6 @@ object SiteEngine {
     fun play(site: Site, spider: String, flag: String, id: String): Pair<String, Map<String, String>> =
         if (isJar(site)) JarEngine.play(site, spider, flag, id)
         else JsEngine.play(site, flag, id)
-
-    private fun <T> call(site: Site, spider: String, what: String, f: () -> Pair<T, T>): T =
-        if (isJar(site)) f().second else f().first
 
     fun parseResult(raw: String, base: String = ""): Pair<List<Category>, List<Vod>> {
         val text = raw.trim()
@@ -137,7 +134,11 @@ object JsEngine {
     private val localStore = ConcurrentHashMap<String, String>()
 
     private fun fetchScript(site: Site): String {
-        val url = site.api.trim()
+        // drpy2 引擎型站点：api 是引擎脚本（import 一堆 assets 库，Rhino 跑不了），
+        // ext 才是 rule 脚本；直接取 rule 走 DrpyRule 子集。
+        val ext = site.ext.trim()
+        val url = if (site.api.contains("drpy", true) && ext.startsWith("http") &&
+            (ext.contains(".js") || ext.contains(".txt"))) ext else site.api.trim()
         return scriptCache.getOrPut(url) { Http.get(url) }
     }
 
@@ -156,14 +157,11 @@ object JsEngine {
             val scope = cx.initStandardObjects()
             installBridges(cx, scope, site)
             var code = fetchScript(site)
-            // Rhino has no async/await; req() is synchronous, so strip the
-            // keywords and the same code runs sequentially.
-            code = code
-                .replace(Regex("""export\s+default\s*"""), "var __exports = ")
-                .replace(Regex("""export\s*\{[^}]*\}\s*;?"""), "")
-                .replace(Regex("""\basync\s+function\b"""), "function")
-                .replace(Regex("""\basync\s*\("""), "(")
-                .replace(Regex("""\bawait\s+"""), "")
+            // Rhino (1.7.15) has no async/await, spread/rest, default
+            // params, for-of, optional chaining or classes. req() is
+            // synchronous, so transpile the modern syntax site scripts
+            // use down to what Rhino parses; same code runs sequentially.
+            code = JsTranspile.transpile(code)
             val s = Session(cx, scope)
             s.eval(code)
             // Normalize exported functions into __api
@@ -236,8 +234,23 @@ object JsEngine {
         val helpers = """
             var module = {exports:{}}; var exports = module.exports;
             var console = {log:function(){}, warn:function(){}, error:function(){}};
-            function log(){}
-            function print(){}
+            var log = function(){};
+            var print = function(){};
+            if (!String.prototype.matchAll) String.prototype.matchAll = function(re){
+              var out = [], m; var r = new RegExp(re.source, re.flags.indexOf('g') >= 0 ? re.flags : re.flags + 'g');
+              while ((m = r.exec(this)) !== null) { out.push(m); if (m.index === r.lastIndex) r.lastIndex++; }
+              return out;
+            };
+            if (!Array.prototype.flat) Array.prototype.flat = function(d){
+              d = d === undefined ? 1 : d; var out = [];
+              this.forEach(function(x){ if (Array.isArray(x) && d > 0) out = out.concat(x.flat(d - 1)); else out.push(x); });
+              return out;
+            };
+            if (!Object.entries) Object.entries = function(o){ return Object.keys(o).map(function(k){ return [k, o[k]]; }); };
+            if (!Object.values) Object.values = function(o){ return Object.keys(o).map(function(k){ return o[k]; }); };
+            if (!String.prototype.padStart) String.prototype.padStart = function(n, c){
+              c = c || ' '; var s = String(this); while (s.length < n) s = c + s; return s;
+            };
             var local = {
               get:function(k){ return __localGet(String(k)); },
               set:function(k,v){ __localSet(String(k), String(v)); },
@@ -520,6 +533,234 @@ object DrpyRule {
         if (name.isBlank()) name = JsoupBridge.pdfh(html, "title").substringBefore("-").trim()
         return Vod(id = vodId, name = name.ifBlank { "详情" }, pic = pic,
             content = content, playFrom = playFrom, playUrl = playUrl)
+    }
+}
+
+
+/** Modern-JS -> Rhino-1.7.15 transpiler (regex subset, original).
+ *  Handles what CatVod JS site scripts actually use: import/export,
+ *  async/await (req is synchronous), optional chaining, nullish,
+ *  rest/spread, default params, for-of, const/let redeclaration,
+ *  destructuring rest. Approximations are safe for site scripts:
+ *  ?. becomes ., ?? becomes ||, const/let become var. */
+object JsTranspile {
+    fun transpile(code: String): String {
+        var s = code
+        s = s.replace(Regex("""import\s+[^;]*?from\s*["'][^"']*["'];?"""), "")
+        s = s.replace(Regex("""import\s*["'][^"']*["'];?"""), "")
+        s = s.replace(Regex("""export\s+default\s*"""), "var __exports = ")
+        s = s.replace(Regex("""export\s*\{[^}]*\}\s*;?"""), "")
+        s = s.replace(Regex("""(?m)^\s*export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)"""), "")
+        s = s.replace(Regex("""\basync\s+function\b"""), "function")
+        s = s.replace(Regex("""\basync\s*\("""), "(")
+        s = s.replace(Regex("""\basync\s+(?=[A-Za-z_$][\w$]*\s*=>)"""), "")
+        s = s.replace(Regex("""\bawait\s+"""), "")
+        s = s.replace("?.[", "[").replace("?.(", "(").replace("?.", ".")
+        s = s.replace(Regex("""\?\?"""), "||")
+        // rest params
+        s = s.replace(Regex("""\(\s*\.\.\.([A-Za-z_$][\w$]*)\s*\)"""), "($1)")
+        s = s.replace(Regex(""",\s*\.\.\.([A-Za-z_$][\w$]*)\s*\)"""), ", $1)")
+        // spread call with simple arg: f(...args)
+        s = s.replace(Regex("""([A-Za-z_$][\w$.]*)\(\s*\.\.\.([A-Za-z_$][\w$]*)\s*\)"""),
+            "$1.apply(null, $2)")
+        // spread call with nested expr: obj.push(...fn(x)) -> push.apply(obj, fn(x))
+        s = Regex("""([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\(\.\.\.([A-Za-z_$][\w$.]*\([^()]*\))\)""")
+            .replace(s) { m -> "${m.groupValues[1]}.${m.groupValues[2]}.apply(${m.groupValues[1]}, ${m.groupValues[3]})" }
+        // destructuring with rest/default: var {a, b = 1, ...rest} = options;
+        s = Regex("""\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*([A-Za-z_$][\w$.]*);""")
+            .replace(s) { m ->
+                val src = m.groupValues[2]
+                val decls = m.groupValues[1].split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    .map { d ->
+                        when {
+                            d.startsWith("...") -> "var ${d.removePrefix("...").trim()} = $src;"
+                            "=" in d -> {
+                                val (name, def) = d.split("=", limit = 2)
+                                val n = name.trim().substringAfter(":").trim()
+                                val key = name.trim().substringBefore(":").trim()
+                                "var $n = $src.$key === undefined ? ${def.trim()} : $src.$key;"
+                            }
+                            ":" in d -> {
+                                val (key, name) = d.split(":", limit = 2)
+                                "var ${name.trim()} = $src.${key.trim()};"
+                            }
+                            else -> "var $d = $src.$d;"
+                        }
+                    }
+                decls.joinToString(" ")
+            }
+        s = objectSpread(s)
+        // object spread (simple cases)
+        s = s.replace(Regex("""\{\s*\.\.\.([A-Za-z_$][\w$.]*)\s*\}"""),
+            "Object.assign({}, $1)")
+        s = Regex("""\{([^{}]*?),\s*\.\.\.([A-Za-z_$][\w$.]*)\s*\}""")
+            .replace(s) { m -> "Object.assign({${m.groupValues[1]}}, ${m.groupValues[2]})" }
+        // array spread
+        s = s.replace(Regex("""\[\s*\.\.\.([A-Za-z_$][\w$.]*)\s*\]"""), "$1.slice()")
+        s = Regex("""\[([^\[\]]*?),\s*\.\.\.([A-Za-z_$][\w$.]*)\s*\]""")
+            .replace(s) { m -> "[${m.groupValues[1]}].concat(${m.groupValues[2]})" }
+        // default params: function f(a, b = x) {  /  (a, b = x) => {
+        fun fixParams(params: String): Pair<String, String> {
+            val parts = mutableListOf<String>(); var depth = 0; val cur = StringBuilder()
+            for (ch in params) {
+                if (ch in "([{") depth++
+                if (ch in ")]}") depth--
+                if (ch == ',' && depth == 0) { parts.add(cur.toString()); cur.clear() }
+                else cur.append(ch)
+            }
+            if (cur.isNotBlank()) parts.add(cur.toString())
+            val out = mutableListOf<String>(); val injects = StringBuilder()
+            for (p in parts) {
+                val mm = Regex("""^\s*([A-Za-z_$][\w$]*)\s*=\s*(.+?)\s*$""", RegexOption.DOT_MATCHES_ALL)
+                    .find(p)
+                if (mm != null) {
+                    out.add(mm.groupValues[1])
+                    injects.append("if(${mm.groupValues[1]}===undefined)${mm.groupValues[1]}=${mm.groupValues[2]};")
+                } else out.add(p.trim())
+            }
+            return out.joinToString(",") to injects.toString()
+        }
+        s = Regex("""(function\s*[A-Za-z_$]*\s*)\(([^()]*(?:\([^()]*\)[^()]*)*)\)(\s*\{)""")
+            .replace(s) { m ->
+                if ("=" !in m.groupValues[2]) m.value else {
+                    val (params, injects) = fixParams(m.groupValues[2])
+                    "${m.groupValues[1]}($params)${m.groupValues[3]}$injects"
+                }
+            }
+        s = Regex("""(\s)\(([^()]*(?:\([^()]*\)[^()]*)*)\)(\s*=>\s*\{)""")
+            .replace(s) { m ->
+                if ("=" !in m.groupValues[2]) m.value else {
+                    val (params, injects) = fixParams(m.groupValues[2])
+                    "${m.groupValues[1]}($params)${m.groupValues[3]}$injects"
+                }
+            }
+        // arrow expression body with defaults, one-liner: (a = 1) => expr
+        s = Regex("""\(([^()]*(?:\([^()]*\)[^()]*)*=[^()]*)\)\s*=>\s*([^\n;]+)""")
+            .replace(s) { m ->
+                val (params, injects) = fixParams(m.groupValues[1])
+                val comma = injects.replace(Regex("""if\(([A-Za-z_$][\w$]*)===undefined\)([A-Za-z_$][\w$]*)=(.+?);""")) { im ->
+                    "${im.groupValues[2]}=(${im.groupValues[1]}===undefined?${im.groupValues[3]}:${im.groupValues[2]}),"
+                }
+                "($params) => ($comma${m.groupValues[2].trim()})"
+            }
+        s = forOf(s)
+        // const/let at statement starts -> var (Rhino redeclaration errors)
+        s = s.replace(Regex("""(^|[;{(\n]\s*)(?:const|let)\s+"""), "$1var ")
+        s = s.replace(Regex("""for\s*\(\s*(?:const|let)\s+"""), "for (var ")
+        // dynamic import / .import property
+        s = s.replace(Regex("""\.import\b"""), "['import']")
+        s = s.replace(Regex("""\bimport\s*\("""), "__dynImport(")
+        return s
+    }
+    /** Object spread via brace matching: {a:1, ...x, b:2} ->
+     *  Object.assign({}, {a:1}, x, {b:2}). Only transforms literals whose
+     *  top-level segments are props/spreads (no statements). */
+    private fun objectSpread(code: String): String {
+        val sb = StringBuilder(); var i = 0
+        while (i < code.length) {
+            val c = code[i]
+            if (c == '"' || c == '\'' || c == '`') {
+                var j = i + 1
+                while (j < code.length && code[j] != c) { if (code[j] == '\\') j++; j++ }
+                sb.append(code, i, minOf(j + 1, code.length)); i = j + 1; continue
+            }
+            if (c == '{') {
+                val end = matchingBrace(code, i)
+                if (end > i) {
+                    val inner = code.substring(i + 1, end)
+                    val segments = splitTopLevel(inner)
+                    val hasSpread = segments.any { it.trim().startsWith("...") }
+                    val looksObject = segments.all { seg ->
+                        val t = seg.trim()
+                        t.isEmpty() || t.startsWith("...") ||
+                            Regex("""^([A-Za-z_$][\w$]*|["'][^"']*["']|\d+)\s*(:|\(|$)""").containsMatchIn(t)
+                    } && !inner.contains(';')
+                    if (hasSpread && looksObject) {
+                        val parts = mutableListOf<String>()
+                        var props = mutableListOf<String>()
+                        fun flush() { if (props.isNotEmpty()) {
+                            parts.add("{" + props.joinToString(",") + "}"); props = mutableListOf() } }
+                        for (seg in segments) {
+                            val t = seg.trim()
+                            if (t.isEmpty()) continue
+                            if (t.startsWith("...")) { flush(); parts.add(t.removePrefix("...").trim()) }
+                            else props.add(t)
+                        }
+                        flush()
+                        sb.append("Object.assign({}, ").append(parts.joinToString(", ")).append(")")
+                        i = end + 1; continue
+                    }
+                }
+            }
+            sb.append(c); i++
+        }
+        return sb.toString()
+    }
+
+    private fun matchingBrace(code: String, start: Int): Int {
+        var depth = 0; var i = start
+        while (i < code.length) {
+            val c = code[i]
+            if (c == '"' || c == '\'' || c == '`') {
+                i++
+                while (i < code.length && code[i] != c) { if (code[i] == '\\') i++; i++ }
+            } else if (c == '{') depth++
+            else if (c == '}') { depth--; if (depth == 0) return i }
+            i++
+        }
+        return -1
+    }
+
+    private fun splitTopLevel(inner: String): List<String> {
+        val parts = mutableListOf<String>(); var depth = 0; val cur = StringBuilder(); var i = 0
+        while (i < inner.length) {
+            val c = inner[i]
+            if (c == '"' || c == '\'' || c == '`') {
+                cur.append(c); i++
+                while (i < inner.length && inner[i] != c) {
+                    if (inner[i] == '\\') { cur.append(inner[i]); i++ }
+                    if (i < inner.length) { cur.append(inner[i]); i++ }
+                }
+                if (i < inner.length) { cur.append(inner[i]); i++ }
+                continue
+            }
+            if (c in "([{") depth++
+            if (c in ")]}") depth--
+            if (c == ',' && depth == 0) { parts.add(cur.toString()); cur.clear() }
+            else cur.append(c)
+            i++
+        }
+        if (cur.isNotBlank()) parts.add(cur.toString())
+        return parts
+    }
+
+    /** for (const x of expr) body -> indexed loop, works with any body. */
+    private fun forOf(code: String): String {
+        val re = Regex("""for\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+""")
+        val sb = StringBuilder(); var pos = 0; var counter = 0
+        while (true) {
+            val m = re.find(code, pos) ?: break
+            // find matching close paren of the for header
+            var depth = 1; var i = m.range.last + 1
+            while (i < code.length && depth > 0) {
+                val c = code[i]
+                if (c == '"' || c == '\'' || c == '`') {
+                    i++
+                    while (i < code.length && code[i] != c) { if (code[i] == '\\') i++; i++ }
+                } else if (c == '(') depth++
+                else if (c == ')') depth--
+                i++
+            }
+            if (depth != 0) break
+            val expr = code.substring(m.range.last + 1, i - 1).trim()
+            counter++
+            sb.append(code, pos, m.range.first)
+            sb.append("for(var __arr$counter=($expr),__i$counter=0,${m.groupValues[1]};")
+            sb.append("__i$counter<__arr$counter.length&&(${m.groupValues[1]}=__arr$counter[__i$counter],true);__i$counter++)")
+            pos = i
+        }
+        sb.append(code, pos, code.length)
+        return sb.toString()
     }
 }
 
