@@ -27,8 +27,8 @@ android {
         applicationId = "com.factory.filmbox"
         minSdk = 21
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.5"
+        versionCode = 8
+        versionName = "1.6"
     }
 
     signingConfigs {

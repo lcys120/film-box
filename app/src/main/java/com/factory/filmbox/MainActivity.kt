@@ -27,6 +27,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -107,6 +109,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -261,10 +264,26 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
     var message by remember { mutableStateOf<String?>(null) }
     var warehouses by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var dismissedUpdateVer by remember { mutableStateOf("") }
+    // 启动后延迟检查不阻塞首页；失败自动重试（国内网络常抽风），结果记下来设置页可见；
+    // 发现新版立即弹窗（播放中先攒着，退出播放再弹，不打断看片）
     LaunchedEffect(Unit) {
         if (store.autoUpdate) {
-            updateInfo = withContext(Dispatchers.IO) {
-                runCatching { AppUpdate.check() }.getOrNull()
+            delay(2500)
+            for (attempt in 0..2) {
+                try {
+                    val info = withContext(Dispatchers.IO) { AppUpdate.check() }
+                    store.lastUpdateCheckAt = System.currentTimeMillis()
+                    store.lastUpdateCheckMsg = if (info == null)
+                        "已是最新版 v${AppUpdate.CURRENT}"
+                    else "发现新版 v${info.version}"
+                    if (info != null && info.version != dismissedUpdateVer) updateInfo = info
+                    break
+                } catch (e: Exception) {
+                    store.lastUpdateCheckAt = System.currentTimeMillis()
+                    store.lastUpdateCheckMsg = "检查失败：${e.message ?: "网络问题"}"
+                    if (attempt < 2) delay(if (attempt == 0) 15000 else 45000)
+                }
             }
         }
     }
@@ -410,7 +429,11 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
         screen = Screen.Home
     }
 
-    updateInfo?.let { info -> UpdateDialog(info, autoDownload = true) { updateInfo = null } }
+    if (screen !is Screen.Play) updateInfo?.let { info ->
+        UpdateDialog(info, autoDownload = true) {
+            dismissedUpdateVer = info.version; updateInfo = null
+        }
+    }
     var beforePlay by remember { mutableStateOf<Screen>(Screen.Home) }
     LaunchedEffect(screen) { if (screen !is Screen.Play) beforePlay = screen }
     val current = screen
@@ -431,7 +454,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
             ) {
                 Text("影视盒子", fontSize = if (isTv) 26.sp else 20.sp, fontWeight = FontWeight.Bold,
                     color = Color(0xFFF5B544))
-                Text(if (isTv) "TV版 v1.5" else "v1.5", fontSize = 12.sp,
+                Text(if (isTv) "TV版 v1.6" else "v1.6", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 Spacer(Modifier.height(12.dp))
                 val firstNavFocus = remember { FocusRequester() }
@@ -453,7 +476,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                 ) {
                     Text("影视盒子", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
                     Spacer(Modifier.width(8.dp))
-                    Text("v1.5", fontSize = 12.sp,
+                    Text("v1.6", fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
@@ -613,9 +636,11 @@ object PosterCache {
         override fun sizeOf(key: String, value: android.graphics.Bitmap) = value.byteCount / 1024
     }
     private val inflight = ConcurrentHashMap<String, CompletableDeferred<android.graphics.Bitmap?>>()
-    private val gate = Semaphore(6)
+    private val gate = Semaphore(12)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var cacheDir: File? = null
+    /** 每张海报最近一次失败原因，长按海报可看，不再一片空白不知道为什么 */
+    val lastError = ConcurrentHashMap<String, String>()
 
     fun init(context: Context) {
         if (cacheDir == null) cacheDir = File(context.cacheDir, "posters").apply { mkdirs() }
@@ -636,45 +661,62 @@ object PosterCache {
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
             BitmapFactory.Options().apply { inSampleSize = sample })
     }
-    private fun fetch(url: String): ByteArray? {
-        val candidates = listOf(url,
-            if (url.startsWith("https://")) "http://" + url.removePrefix("https://")
-            else "https://" + url.removePrefix("http://")).distinct()
-        for (cand in candidates) {
-            var current = cand
-            repeat(4) {
-                val bytes = runCatching {
-                    val conn = URL(current).openConnection() as java.net.HttpURLConnection
-                    conn.connectTimeout = 5000; conn.readTimeout = 6000
-                    conn.instanceFollowRedirects = false
-                    conn.setRequestProperty("User-Agent",
-                        "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
-                    conn.setRequestProperty("Accept", "image/*,*/*;q=0.8")
-                    runCatching { val u = URL(current)
-                        conn.setRequestProperty("Referer", "${u.protocol}://${u.host}/") }
-                    val code = conn.responseCode
-                    when {
-                        code in 301..308 -> {
-                            val loc = conn.getHeaderField("Location"); conn.disconnect()
-                            if (!loc.isNullOrBlank()) current = URL(URL(current), loc).toString()
-                            null
-                        }
-                        code in 200..299 -> conn.inputStream.use { it.readBytes() }
-                            .also { conn.disconnect() }
-                        else -> { conn.disconnect(); null }
+    /** 单次请求：跟随最多3次重定向，失败立即返回原因，不原地重试堵队列 */
+    private fun fetchOnce(startUrl: String, referer: String?): Pair<ByteArray?, String> {
+        var current = startUrl
+        repeat(4) {
+            try {
+                val conn = URL(current).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 4000; conn.readTimeout = 5000
+                conn.instanceFollowRedirects = false
+                conn.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
+                conn.setRequestProperty("Accept", "image/*,*/*;q=0.8")
+                if (referer != null) conn.setRequestProperty("Referer", referer)
+                val code = conn.responseCode
+                when {
+                    code in 301..308 -> {
+                        val loc = conn.getHeaderField("Location"); conn.disconnect()
+                        if (loc.isNullOrBlank()) return null to "重定向无地址($code)"
+                        current = URL(URL(current), loc).toString()
                     }
-                }.getOrNull()
-                if (bytes != null && bytes.isNotEmpty()) return bytes
-                if (current == cand) return@repeat
+                    code in 200..299 -> {
+                        val bytes = conn.inputStream.use { it.readBytes() }
+                        conn.disconnect()
+                        return if (bytes.isNotEmpty()) bytes to "" else null to "返回空内容"
+                    }
+                    else -> { conn.disconnect(); return null to "HTTP $code" }
+                }
+            } catch (e: Exception) {
+                return null to (e.javaClass.simpleName + ": " + (e.message ?: "网络错误"))
             }
         }
-        return null
+        return null to "重定向太多"
     }
-    suspend fun load(context: Context, rawUrl: String): android.graphics.Bitmap? {
+
+    /** 多策略依次试：带图床Referer直连 -> 无Referer -> 换http/https协议。每种只试一次快速失败 */
+    private fun fetch(url: String): Pair<ByteArray?, String> {
+        val hostReferer = runCatching { val u = URL(url); "${u.protocol}://${u.host}/" }.getOrNull()
+        val swapped = if (url.startsWith("https://")) "http://" + url.removePrefix("https://")
+            else "https://" + url.removePrefix("http://")
+        val strategies = listOf(url to hostReferer, url to null, swapped to hostReferer)
+        var reason = ""
+        for ((u, ref) in strategies) {
+            val (bytes, err) = fetchOnce(u, ref)
+            if (bytes != null) return bytes to ""
+            reason = err
+            // 404/403 换策略还有机会；超时也快速换，不堵后面海报
+        }
+        return null to reason
+    }
+    suspend fun load(context: Context, rawUrl: String, force: Boolean = false): android.graphics.Bitmap? {
         init(context)
         val url = CmsApi.normalizeUrl(rawUrl)
-        if (!url.startsWith("http")) return null
-        mem.get(url)?.let { return it }
+        if (!url.startsWith("http")) {
+            lastError[rawUrl] = if (url.isBlank()) "站点没给海报地址" else "海报地址不完整：$url"
+            return null
+        }
+        if (!force) mem.get(url)?.let { return it }
         val deferred = CompletableDeferred<android.graphics.Bitmap?>()
         val existing = inflight.putIfAbsent(url, deferred)
         if (existing != null) return existing.await()
@@ -683,12 +725,15 @@ object PosterCache {
                 gate.withPermit {
                     mem.get(url)?.let { return@withPermit it }
                     val file = diskFile(url)
-                    val cached = file?.takeIf { it.exists() && it.length() > 0 }
+                    val cached = if (force) null else file?.takeIf { it.exists() && it.length() > 0 }
                         ?.let { runCatching { decodeSampled(it.readBytes()) }.getOrNull() }
                     if (cached != null) { mem.put(url, cached); return@withPermit cached }
-                    var bytes = fetch(url)
-                    if (bytes == null) bytes = fetch(url) // 失败自动重试一次
+                    if (force) runCatching { file?.delete() }
+                    val (bytes, err) = if (!force && cached != null) null to "" else fetch(url)
                     val decoded = bytes?.let { decodeSampled(it) }
+                    if (decoded == null) lastError[url] =
+                        if (bytes != null) "下载到了但不是可显示的图片（可能被防盗链拦截）" else err
+                    else lastError.remove(url)
                     if (decoded != null && bytes != null) {
                         mem.put(url, decoded)
                         runCatching { file?.writeBytes(bytes) }
@@ -709,7 +754,7 @@ object PosterCache {
         } finally { inflight.remove(url) }
     }
     fun preload(context: Context, urls: List<String>) {
-        urls.filter { it.isNotBlank() }.distinct().take(30).forEach { u ->
+        urls.filter { it.isNotBlank() }.distinct().take(12).forEach { u ->
             if (peek(u) == null) scope.launch { load(context, u) }
         }
     }
@@ -735,26 +780,57 @@ object ScreenCache {
     val detailLine = mutableMapOf<String, Int>()
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Poster(url: String, modifier: Modifier = Modifier, title: String = "") {
+fun Poster(url: String, modifier: Modifier = Modifier, title: String = "", onClick: () -> Unit = {}) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var bitmap by remember(url) { mutableStateOf(PosterCache.peek(url)) }
+    var failed by remember(url) { mutableStateOf(false) }
+    var showInfo by remember(url) { mutableStateOf(false) }
     LaunchedEffect(url) {
-        if (bitmap == null) bitmap = PosterCache.load(context, url)
+        if (bitmap == null) {
+            bitmap = PosterCache.load(context, url)
+            failed = bitmap == null
+        }
     }
     Box(modifier.background(Brush.verticalGradient(listOf(
-            MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.background))),
+            MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.background)))
+        .combinedClickable(onClick = onClick, onLongClick = { if (bitmap == null) showInfo = true }),
         contentAlignment = Alignment.Center) {
         val bmp = bitmap
         if (bmp != null) {
             Image(bmp.asImageBitmap(), contentDescription = null,
                 modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         } else {
-            Text(title.ifBlank { "影视" }, maxLines = 3, overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
-                fontSize = 14.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(8.dp))
+            Column(horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(8.dp)) {
+                Text(title.ifBlank { "影视" }, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                    fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                if (failed) Text("海报未加载·长按看原因", fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f))
+            }
         }
+    }
+    if (showInfo) {
+        val key = CmsApi.normalizeUrl(url)
+        AlertDialog(
+            onDismissRequest = { showInfo = false },
+            title = { Text("海报加载失败") },
+            text = { Text("片名：${title.ifBlank { "—" }}\n地址：${key.ifBlank { url.ifBlank { "（站点没给海报地址）" } }}\n原因：${PosterCache.lastError[key] ?: PosterCache.lastError[url] ?: "未知，点重试再试一次"}",
+                fontSize = 12.sp) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showInfo = false; failed = false
+                    scope.launch {
+                        bitmap = PosterCache.load(context, url, force = true)
+                        failed = bitmap == null
+                    }
+                }) { Text("重试加载") }
+            },
+            dismissButton = { TextButton(onClick = { showInfo = false }) { Text("关闭") } }
+        )
     }
 }
 
@@ -793,7 +869,7 @@ fun VodCard(vod: Vod, isTv: Boolean, onClick: () -> Unit) {
             .padding(4.dp)
     ) {
         Box {
-            Poster(vod.pic, Modifier.fillMaxWidth().aspectRatio(0.72f).clip(RoundedCornerShape(10.dp)), vod.name)
+            Poster(vod.pic, Modifier.fillMaxWidth().aspectRatio(0.72f).clip(RoundedCornerShape(10.dp)), vod.name, onClick)
             if (vod.remarks.isNotBlank()) {
                 Text(
                     vod.remarks, fontSize = 11.sp, color = Color.White, maxLines = 1,
@@ -1005,7 +1081,7 @@ fun HomeScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = keyword, onValueChange = { keyword = it; saveHomeCache() },
-                    placeholder = { Text("搜电影 / 电视剧 / 短剧", fontSize = 14.sp) },
+                    placeholder = { Text("搜电影/电视剧/短剧", fontSize = 13.sp, maxLines = 1, softWrap = false) },
                     singleLine = true,
                     modifier = Modifier.weight(1f).height(48.dp),
                     shape = RoundedCornerShape(24.dp),
@@ -1075,7 +1151,7 @@ fun HomeScreen(
                         Column(Modifier.width(if (isTv) 150.dp else 110.dp)
                             .clickable { onHistoryPlay(item) }) {
                             Poster(item.pic, Modifier.fillMaxWidth().aspectRatio(0.72f)
-                                .clip(RoundedCornerShape(8.dp)))
+                                .clip(RoundedCornerShape(8.dp)), item.vodName) { onHistoryPlay(item) }
                             Text(item.vodName, fontSize = 13.sp, maxLines = 1,
                                 overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
                             Text("${item.episodeName} · ${fmtTime(item.positionMs)}", fontSize = 11.sp,
@@ -1178,7 +1254,7 @@ fun HomeScreen(
                                     .clip(RoundedCornerShape(18.dp))
                                     .clickable { onVod(currentSite!!, hero) }
                             ) {
-                                Poster(hero.pic, Modifier.fillMaxSize(), hero.name)
+                                Poster(hero.pic, Modifier.fillMaxSize(), hero.name) { onVod(currentSite!!, hero) }
                                 Box(Modifier.fillMaxSize().background(
                                     Brush.verticalGradient(listOf(
                                         Color.Transparent, Color(0xE6000000)))))
@@ -2024,7 +2100,7 @@ fun MineScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Poster(item.pic, Modifier.width(54.dp).aspectRatio(0.72f)
-                        .clip(RoundedCornerShape(6.dp)))
+                        .clip(RoundedCornerShape(6.dp)), item.vodName) { onPlayHistory(item) }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(item.vodName, fontSize = 16.sp, fontWeight = FontWeight.Bold,
@@ -2447,10 +2523,18 @@ fun SettingsScreen(
                             updScope.launch {
                                 try {
                                     val info = withContext(Dispatchers.IO) { AppUpdate.check() }
-                                    if (info == null) updateMsg = "已是最新版 v${AppUpdate.CURRENT}"
-                                    else foundUpdate = info
+                                    store.lastUpdateCheckAt = System.currentTimeMillis()
+                                    if (info == null) {
+                                        updateMsg = "已是最新版 v${AppUpdate.CURRENT}"
+                                        store.lastUpdateCheckMsg = updateMsg!!
+                                    } else {
+                                        store.lastUpdateCheckMsg = "发现新版 v${info.version}"
+                                        foundUpdate = info
+                                    }
                                 } catch (e: Exception) {
+                                    store.lastUpdateCheckAt = System.currentTimeMillis()
                                     updateMsg = "检查更新失败：${e.message ?: "网络问题"}，稍后再试，不影响使用。"
+                                    store.lastUpdateCheckMsg = updateMsg!!
                                 } finally { checkingUpdate = false }
                             }
                         }
@@ -2462,7 +2546,14 @@ fun SettingsScreen(
                 updateMsg?.let {
                     Spacer(Modifier.height(8.dp)); Text(it, fontSize = 13.sp)
                 }
-                foundUpdate?.let { info -> UpdateDialog(info) { foundUpdate = null } }
+                if (updateMsg == null && store.lastUpdateCheckAt > 0) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("上次检查：" + java.text.SimpleDateFormat("MM-dd HH:mm",
+                        java.util.Locale.CHINA).format(java.util.Date(store.lastUpdateCheckAt)) +
+                        " · " + store.lastUpdateCheckMsg, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+                }
+                foundUpdate?.let { info -> UpdateDialog(info, autoDownload = true) { foundUpdate = null } }
             }
         }
         item {
@@ -2491,7 +2582,7 @@ fun SettingsScreen(
             }
         }
         item {
-            Text("影视盒子 v1.5 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
+            Text("影视盒子 v1.6 · 安卓+TV 单 APK · 空壳播放器，不预置片源，用户自行导入配置。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
         }

@@ -334,7 +334,15 @@ object CmsApi {
 
     fun normalizeUrl(u: String, base: String = ""): String {
         var s = u.trim().replace("\\/", "/").trim('"', '\'')
-        if (s.isBlank()) return ""
+        // 有的站点海报字段塞多个地址（#或|分隔），只取第一个
+        if (s.contains("#http")) s = s.substringBefore("#http")
+        if (s.contains("|http")) s = s.substringBefore("|http")
+        s = s.trim()
+        if (s.isBlank() || s.startsWith("data:")) return ""
+        // 地址里的空格/中文不编码请求会直接失败，逐字百分号编码
+        s = buildString { for (ch in s) {
+            if (ch.code > 127 || ch == ' ') append(ch.toString().toByteArray(Charsets.UTF_8)
+                .joinToString("") { "%%%02X".format(it) }) else append(ch) } }
         if (s.startsWith("//")) s = "https:$s"
         if (s.startsWith("http")) return s
         if (base.startsWith("http"))
@@ -652,6 +660,15 @@ class Store(context: Context) {
     var autoUpdate: Boolean
         get() = prefs.getBoolean("auto_update", true)
         set(v) = prefs.edit().putBoolean("auto_update", v).apply()
+
+    /** 上次检查更新时间/结果，设置页可见，失败不静默 */
+    var lastUpdateCheckAt: Long
+        get() = prefs.getLong("update_check_at", 0L)
+        set(v) = prefs.edit().putLong("update_check_at", v).apply()
+
+    var lastUpdateCheckMsg: String
+        get() = prefs.getString("update_check_msg", "") ?: ""
+        set(v) = prefs.edit().putString("update_check_msg", v).apply()
 
     var autoNext: Boolean
         get() = prefs.getBoolean("auto_next", true)

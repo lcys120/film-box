@@ -15,8 +15,9 @@ data class UpdateInfo(val version: String, val notes: String, val apkUrl: String
 
 /** 应用内更新：查 GitHub Releases 最新版，下载 APK 调起系统安装 */
 object AppUpdate {
-    const val CURRENT = "1.5"
+    const val CURRENT = "1.6"
     private const val API = "https://api.github.com/repos/lcys120/film-box/releases/latest"
+    private const val LATEST_PAGE = "https://github.com/lcys120/film-box/releases/latest"
 
     fun isNewer(remote: String, current: String = CURRENT): Boolean {
         fun parts(v: String) = v.trim().removePrefix("v").split(".")
@@ -29,30 +30,70 @@ object AppUpdate {
         return false
     }
 
-    /** 返回最新版信息；已是最新返回 null；失败抛异常由调用方人话提示 */
-    fun check(): UpdateInfo? {
-        val conn = URL(API).openConnection() as HttpURLConnection
-        conn.connectTimeout = 10000; conn.readTimeout = 15000
+    /** 从 releases/latest 重定向地址里取 tag，如 .../releases/tag/v1.6 -> v1.6 */
+    fun tagFromLocation(location: String?): String? =
+        location?.substringAfter("/releases/tag/", "")?.substringBefore("?")
+            ?.substringBefore("/")?.trim()?.takeIf { it.isNotBlank() }
+
+    private fun open(url: String, follow: Boolean = true): HttpURLConnection {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 8000; conn.readTimeout = 12000
+        conn.instanceFollowRedirects = follow
         conn.setRequestProperty("User-Agent", "FilmBox/$CURRENT")
-        conn.setRequestProperty("Accept", "application/vnd.github+json")
-        if (conn.responseCode !in 200..299) throw Exception("检查更新失败（${conn.responseCode}）")
-        val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-        val tag = json.optString("tag_name").trim()
-        if (tag.isBlank() || !isNewer(tag)) return null
-        val assets = json.optJSONArray("assets")
-        var apkUrl = ""; var apkName = "影视盒子$tag.apk"
-        if (assets != null) for (i in 0 until assets.length()) {
-            val a = assets.optJSONObject(i) ?: continue
-            val name = a.optString("name")
-            if (name.endsWith(".apk", true)) {
-                apkUrl = a.optString("browser_download_url"); apkName = name; break
+        return conn
+    }
+
+    /**
+     * 返回最新版信息；已是最新返回 null；两条通道都失败才抛异常。
+     * 主通道 GitHub API；国内 API 常不通，备用通道走 releases/latest 重定向拿 tag，
+     * APK 地址按固定规则拼（GitHub 附件名中文会被清洗为 vX.Y.apk）。
+     */
+    fun check(): UpdateInfo? {
+        var apiError: Exception? = null
+        try {
+            val conn = open(API)
+            conn.setRequestProperty("Accept", "application/vnd.github+json")
+            if (conn.responseCode !in 200..299)
+                throw Exception("检查更新失败（${conn.responseCode}）")
+            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            val tag = json.optString("tag_name").trim()
+            if (tag.isBlank()) throw Exception("没拿到最新版本号")
+            if (!isNewer(tag)) return null
+            val assets = json.optJSONArray("assets")
+            var apkUrl = ""; var apkName = "影视盒子$tag.apk"
+            if (assets != null) for (i in 0 until assets.length()) {
+                val a = assets.optJSONObject(i) ?: continue
+                val name = a.optString("name")
+                if (name.endsWith(".apk", true)) {
+                    apkUrl = a.optString("browser_download_url"); apkName = name; break
+                }
             }
+            if (apkUrl.isBlank()) throw Exception("新版 $tag 还没附 APK，稍后再试")
+            val notes = json.optString("body").lines()
+                .filter { it.isNotBlank() && !it.startsWith("#") }
+                .take(12).joinToString("\n").take(800)
+            return UpdateInfo(tag.removePrefix("v"), notes, apkUrl, apkName)
+        } catch (e: Exception) {
+            apiError = e
         }
-        if (apkUrl.isBlank()) throw Exception("新版 $tag 还没附 APK，稍后再试")
-        val notes = json.optString("body").lines()
-            .filter { it.isNotBlank() && !it.startsWith("#") }
-            .take(12).joinToString("\n").take(800)
-        return UpdateInfo(tag.removePrefix("v"), notes, apkUrl, apkName)
+        // 备用通道：不跟随重定向，从 Location 读最新 tag
+        try {
+            val conn = open(LATEST_PAGE, follow = false)
+            val tag = tagFromLocation(conn.getHeaderField("Location"))
+                ?: throw Exception("备用通道没拿到版本号（${conn.responseCode}）")
+            conn.disconnect()
+            if (!isNewer(tag)) return null
+            val ver = tag.removePrefix("v")
+            return UpdateInfo(
+                ver,
+                "发现新版 v$ver，点「下载并安装」自动下载升级，配置和记录不丢。",
+                "https://github.com/lcys120/film-box/releases/download/$tag/v$ver.apk",
+                "v$ver.apk"
+            )
+        } catch (e: Exception) {
+            throw Exception("网络连不上更新服务器（${apiError?.message ?: e.message ?: "超时"}），" +
+                "检查网络后在设置里点「检查更新」重试")
+        }
     }
 
     fun download(context: Context, info: UpdateInfo, onProgress: (Int) -> Unit): File {
