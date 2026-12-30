@@ -102,6 +102,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -588,20 +589,33 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
         }
     }
     if (showExit) {
-        AlertDialog(
-            onDismissRequest = { showExit = false },
-            title = { Text("退出影视盒子？") },
-            text = { Text("确定要退出吗？") },
-            confirmButton = {
-                Button(onClick = {
-                    showExit = false
-                    (appContext as? android.app.Activity)?.finish()
-                }) { Text("退出") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showExit = false }) { Text("继续看") }
+        // 退出弹窗焦点高对比：选中放大+白底深字+粗白边，未选中灰暗，
+        // 一眼分清选哪个；默认停在「继续看」，遥控器左右键切换
+        Dialog(onDismissRequest = { showExit = false }) {
+            Surface(shape = RoundedCornerShape(18.dp),
+                color = Color(0xFF17171C)) {
+                Column(Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("退出影视盒子？", fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold, color = Color.White)
+                    Spacer(Modifier.height(8.dp))
+                    Text("确定要退出吗？", fontSize = 15.sp,
+                        color = Color(0xFFBBBBBB))
+                    Spacer(Modifier.height(22.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                        val keepFocus = remember { FocusRequester() }
+                        LaunchedEffect(Unit) {
+                            runCatching { keepFocus.requestFocus() }
+                        }
+                        ExitChoice("继续看", keepFocus) { showExit = false }
+                        ExitChoice("退出", null) {
+                            showExit = false
+                            (appContext as? android.app.Activity)?.finish()
+                        }
+                    }
+                }
             }
-        )
+        }
     }
 
     if (screen !is Screen.Play) updateInfo?.let { info ->
@@ -823,6 +837,29 @@ fun NavItem(label: String, selected: Boolean, big: Boolean, modifier: Modifier =
                 selected -> MaterialTheme.colorScheme.onSurface
                 else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
             })
+    }
+}
+
+/** 退出弹窗按钮：聚焦=放大 1.15+白底+深字+3dp 白边，未聚焦=深灰底灰字 */
+@Composable
+fun ExitChoice(text: String, focusRequester: FocusRequester?, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.15f else 1f, label = "exitFocus")
+    Box(
+        Modifier.scale(scale).clip(RoundedCornerShape(14.dp))
+            .background(if (focused) Color.White else Color(0xFF2C2C33))
+            .border(if (focused) 3.dp else 1.dp,
+                if (focused) Color.White else Color(0xFF55555F),
+                RoundedCornerShape(14.dp))
+            .then(if (focusRequester != null)
+                Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable { onClick() }
+            .padding(horizontal = 34.dp, vertical = 15.dp)
+    ) {
+        Text(text, fontSize = 19.sp, maxLines = 1,
+            fontWeight = if (focused) FontWeight.Bold else FontWeight.Normal,
+            color = if (focused) Color(0xFF111111) else Color(0xFF9A9AA3))
     }
 }
 
@@ -1265,7 +1302,7 @@ fun HomeScreen(
     var fusionJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     // 海报补图回填：融合列表无图条目按站批量查详情补海报，补完回填并落盘，
     // 融合缓存含海报地址，下次打开海报直接显示、不丢
-    fun backfillPosters(catName: String) {
+    fun backfillPosters(catName: String, saveCache: Boolean = true) {
         val cfg = config ?: return
         if (fused.none { it.second.pic.isBlank() && it.second.id.isNotBlank() }) return
         scope.launch {
@@ -1276,9 +1313,11 @@ fun HomeScreen(
                 fused.count { it.second.pic.isNotBlank() }) {
                 fused = filled
                 saveHomeCache()
-                val hash = srcHash; val ok = okSites
-                withContext(Dispatchers.IO) {
-                    store.saveFusionCache(cfg.url, catName, hash, ok, filled)
+                if (saveCache) {
+                    val hash = srcHash; val ok = okSites
+                    withContext(Dispatchers.IO) {
+                        store.saveFusionCache(cfg.url, catName, hash, ok, filled)
+                    }
                 }
             }
         }
@@ -1307,6 +1346,18 @@ fun HomeScreen(
                 }
             }
         }
+        // 永不白屏：当前分类还没内容时，先拿落盘的「推荐」缓存垫上屏，
+        // 融合结果回来再替换；没有缓存才显示融合进度
+        if (fused.isEmpty() && catName != "推荐") {
+            val rec = store.loadFusionCache(cfg.url, "推荐")
+            val byKey = sites.associateBy { it.key }
+            val items = rec?.items?.mapNotNull { (key, vod) ->
+                byKey[key]?.let { it to vod } } ?: emptyList()
+            if (items.isNotEmpty()) {
+                fused = items
+                notice = "正在拉「$catName」内容，先显示上次的推荐…"
+            }
+        }
         if (!silent && fused.isEmpty()) homeLoading = true
         if (!silent) homeError = null
         fusionJob?.cancel()
@@ -1331,7 +1382,7 @@ fun HomeScreen(
                     val have = kept.map { Fusion.dedupeKey(it.second) }.toSet()
                     return kept + snapshot.filter { Fusion.dedupeKey(it.second) !in have }
                 }
-                val (list, ok) = Fusion.aggregateHome(cfg, sites, keywordCat,
+                val agg = Fusion.aggregateHome(cfg, sites, keywordCat,
                     onPartial = { snapshot, okSoFar ->
                         withContext(Dispatchers.Main) {
                             if (fusionCat == catName && snapshot.isNotEmpty()) {
@@ -1347,6 +1398,7 @@ fun HomeScreen(
                         store.saveSiteHealth(cfg.url, site.key, if (okSite) ms else -1L)
                     })
                 if (fusionCat != catName) return@launch
+                val list = agg.items; val ok = agg.okSites
                 if (list.isNotEmpty()) {
                     // 源清单变了/手动刷新：最终以新融合为准（海报从旧列表带过来不丢），
                     // 增量过程先合并上屏不闪空
@@ -1364,13 +1416,34 @@ fun HomeScreen(
                         }
                     } else mergeInto(list)
                     okSites = ok; homeError = null
-                    val hash = srcHash; val toSave = fused
-                    withContext(Dispatchers.IO) {
-                        store.saveFusionCache(cfg.url, catName, hash, ok, toSave)
+                    if (agg.fallbackOnly && catName != "推荐") {
+                        // 只有推荐兜底：先看内容，不落该分类缓存，下次打开还会重试专属内容
+                        notice = "「$catName」专属内容暂时没拉到，先显示各站推荐兜底。${agg.diag}"
+                        backfillPosters(catName, saveCache = false)
+                    } else {
+                        notice = null
+                        val hash = srcHash; val toSave = fused
+                        withContext(Dispatchers.IO) {
+                            store.saveFusionCache(cfg.url, catName, hash, ok, toSave)
+                        }
+                        backfillPosters(catName)
                     }
-                    backfillPosters(catName)
-                } else if (!silent && fused.isEmpty()) {
-                    homeError = "最快的一批站暂时没拉到内容（共 ${sites.size} 站），点刷新重试或去设置检测源。"
+                } else if (fused.isEmpty()) {
+                    // 全部站试完仍没内容：回退任一分类落盘缓存，实在没有才报错带诊断
+                    val anyCache = listOf("推荐", "电影", "电视剧", "综艺", "动漫", "短剧")
+                        .firstNotNullOfOrNull { store.loadFusionCache(cfg.url, it) }
+                    val byKey = sites.associateBy { it.key }
+                    val items = anyCache?.items?.mapNotNull { (key, vod) ->
+                        byKey[key]?.let { it to vod } } ?: emptyList()
+                    if (items.isNotEmpty()) {
+                        fused = items; homeError = null
+                        notice = "这次没拉到新内容，先显示上次缓存。${agg.diag}"
+                        backfillPosters(catName, saveCache = false)
+                    } else {
+                        homeError = "全部站都试过仍没拉到内容。${agg.diag}。点刷新重试，或去设置检测源/换个网络。"
+                    }
+                } else if (!silent) {
+                    notice = "这次刷新没拉到新内容，继续显示现有内容。${agg.diag}"
                 }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
@@ -1406,9 +1479,20 @@ fun HomeScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = keyword, onValueChange = { keyword = it; saveHomeCache() },
-                    placeholder = { Text("搜电影/电视剧/短剧", fontSize = 13.sp, maxLines = 1, softWrap = false) },
+                    // 占位字下半截被裁根因：48dp 高 + 默认内边距/字体行高
+                    // 挤压。加高到 56dp、字号行高对齐并关字体内边距，
+                    // 手机/TV 都完整显示；输入文字同一样式不裁切。
+                    placeholder = { Text("搜电影/电视剧/短剧", fontSize = 14.sp,
+                        lineHeight = 20.sp, maxLines = 1, softWrap = false,
+                        style = androidx.compose.ui.text.TextStyle(
+                            platformStyle = androidx.compose.ui.text.PlatformTextStyle(
+                                includeFontPadding = false))) },
+                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        platformStyle = androidx.compose.ui.text.PlatformTextStyle(
+                            includeFontPadding = false)),
                     singleLine = true,
-                    modifier = Modifier.weight(1f).height(48.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 56.dp),
                     shape = RoundedCornerShape(24.dp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = {
@@ -1420,7 +1504,7 @@ fun HomeScreen(
                 Button(onClick = {
                     if (keyword.isNotBlank()) onSearch(keyword.trim())
                     else notice = "先输入片名再搜索"
-                }, modifier = Modifier.height(48.dp),
+                }, modifier = Modifier.height(56.dp),
                     shape = RoundedCornerShape(24.dp)) { Text("搜索") }
             }
         }
@@ -1762,55 +1846,137 @@ fun SearchScreen(
     onVod: (Site, Vod) -> Unit, onBack: () -> Unit
 ) {
     val cacheKey = keyword + "|" + (config?.url ?: "")
-    val cachedSearch = remember { ScreenCache.search[cacheKey] }
+    // 空结果不缓存：旧版空结果也进缓存，返回再搜直接命中空、永远搜不到。
+    // 命中时若为空一律当没缓存重新拉；有结果才秒显（返回不重搜）。
+    val cachedSearch = remember {
+        ScreenCache.search[cacheKey]?.takeIf { it.results.isNotEmpty() }
+            .also { if (it == null) ScreenCache.search.remove(cacheKey) }
+    }
     var results by remember { mutableStateOf(cachedSearch?.results ?: emptyList()) }
     var searchTriples by remember { mutableStateOf<List<Triple<Site, Vod, Long>>>(emptyList()) }
     var loading by remember { mutableStateOf(cachedSearch == null) }
     var doneSites by remember { mutableIntStateOf(0) }
     var failedSites by remember { mutableIntStateOf(cachedSearch?.failed ?: 0) }
+    var retryTick by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
     val searchGridState = rememberLazyGridState(
         cachedSearch?.scrollIndex ?: 0, cachedSearch?.scrollOffset ?: 0)
     val hidden = config?.let { store.hiddenSiteKeys(it.url) } ?: emptySet()
-    val searchableSites = config?.sites?.filter { it.searchable && it.key !in hidden } ?: emptyList()
-    // 配置把 searchable 全标 0 时兜底搜全部站点，避免点了没反应
-    val sitesToSearch = searchableSites.ifEmpty {
-        config?.sites?.filter { it.key !in hidden } ?: emptyList()
+    // 融合站全搜：不再只搜 searchable=1 子集（很多站标 0 其实能搜，
+    // 只搜子集是「不能正常搜索」主因）。已删站不搜、成人站仍过滤；
+    // searchable 的排前面先出结果，其余站随后增量补上。
+    val sitesToSearch = remember(config, hidden) {
+        val all = config?.sites?.filter {
+            it.key !in hidden && !AdultFilter.isAdult(it.name, it.key, it.api)
+        } ?: emptyList()
+        val health = config?.let { store.siteHealth(it.url) } ?: emptyMap()
+        Fusion.rankSites(all, health)
+            .sortedByDescending { it.searchable }
     }
     val totalSites = sitesToSearch.size
 
-    LaunchedEffect(keyword, config?.url) {
-        if (cachedSearch != null) return@LaunchedEffect // 返回秒显上次结果，不重搜
-        loading = true; results = emptyList(); searchTriples = emptyList(); doneSites = 0; failedSites = 0
+    LaunchedEffect(keyword, config?.url, retryTick) {
+        if (cachedSearch != null && retryTick == 0) {
+            // 返回秒显；海报若还有缺的后台补一次回填
+            val cfg = config
+            if (cfg != null && results.any { it.second.pic.isBlank() && it.second.id.isNotBlank() }) {
+                val filled = runCatching { Fusion.enrichMissing(cfg, results) }.getOrNull()
+                if (filled != null && filled.count { it.second.pic.isNotBlank() } >
+                    results.count { it.second.pic.isNotBlank() }) {
+                    results = filled
+                    ScreenCache.search[cacheKey] = ScreenCache.SearchState(filled,
+                        failedSites, searchGridState.firstVisibleItemIndex,
+                        searchGridState.firstVisibleItemScrollOffset)
+                }
+            }
+            return@LaunchedEffect
+        }
+        loading = true; results = emptyList(); searchTriples = emptyList()
+        doneSites = 0; failedSites = 0
+        ScreenCache.search.remove(cacheKey)
         if (sitesToSearch.isEmpty()) { loading = false; return@LaunchedEffect }
-        // 并行逐站搜索（限 8 并发），单站 8 秒超时跳过，不卡死整页
-        val sem = Semaphore(8)
+        // 逐站增量上屏：并发 12，哪站先返回先合并显示，不等全部；
+        // 单站只搜不补海报（enrich=false）+ 12 秒超时，慢站超时只丢
+        // 该站、已返回结果保留；海报后台批量补图回填不阻塞上屏。
+        val sem = Semaphore(12)
+        val triplesLock = Any()
+        var enrichJob: kotlinx.coroutines.Job? = null
+        fun scheduleEnrich() {
+            val cfg = config ?: return
+            enrichJob?.cancel()
+            enrichJob = scope.launch {
+                kotlinx.coroutines.delay(600)
+                val cur = results
+                if (cur.none { it.second.pic.isBlank() && it.second.id.isNotBlank() })
+                    return@launch
+                val filled = runCatching { Fusion.enrichMissing(cfg, cur) }
+                    .getOrNull() ?: return@launch
+                // 只回填海报/评分等，不动顺序与条目，焦点不跳
+                val byKey = filled.associateBy { it.first.key + "|" + it.second.id }
+                val merged = results.map { pair ->
+                    val f = byKey[pair.first.key + "|" + pair.second.id]
+                    if (f != null && pair.second.pic.isBlank() && f.second.pic.isNotBlank())
+                        pair.first to pair.second.copy(pic = f.second.pic,
+                            picReferer = pair.second.picReferer.ifBlank { f.second.picReferer },
+                            year = pair.second.year.ifBlank { f.second.year },
+                            area = pair.second.area.ifBlank { f.second.area },
+                            typeName = pair.second.typeName.ifBlank { f.second.typeName },
+                            score = pair.second.score.ifBlank { f.second.score })
+                    else pair
+                }
+                if (merged.count { it.second.pic.isNotBlank() } >
+                    results.count { it.second.pic.isNotBlank() }) results = merged
+            }
+        }
         coroutineScope {
             sitesToSearch.map { site ->
                 async(Dispatchers.IO) {
                     sem.withPermit {
                         val t0 = System.currentTimeMillis()
-                        val found = withTimeoutOrNull(8000) {
+                        var failed = false
+                        val found = withTimeoutOrNull(12000) {
                             runCatching {
-                                CmsApi.search(site, keyword, config?.spider.orEmpty())
-                            }.getOrElse { failedSites++; emptyList() }
+                                CmsApi.search(site, keyword, config?.spider.orEmpty(),
+                                    enrich = false, timeoutMs = 10000)
+                            }.getOrElse { failed = true; emptyList() }
                         }
-                        if (found == null) failedSites++
-                        else if (found.isNotEmpty()) {
-                            val ms = System.currentTimeMillis() - t0
-                            val mapped = found.map { Triple(site, it, ms) }
-                            withContext(Dispatchers.Main) {
-                                searchTriples = searchTriples + mapped
-                                results = Fusion.dedupe(searchTriples)
+                        if (found == null) failed = true
+                        withContext(Dispatchers.Main) {
+                            if (failed) failedSites++
+                            if (!found.isNullOrEmpty()) {
+                                val ms = System.currentTimeMillis() - t0
+                                synchronized(triplesLock) {
+                                    searchTriples = searchTriples +
+                                        found.map { Triple(site, it, ms) }
+                                }
+                                // 保留已补好的海报不被新一轮去重冲掉
+                                val oldPics = results.associate {
+                                    (it.first.key + "|" + it.second.id) to it.second }
+                                results = Fusion.dedupe(searchTriples).map { pair ->
+                                    val old = oldPics[pair.first.key + "|" + pair.second.id]
+                                    if (pair.second.pic.isBlank() && old != null &&
+                                        old.pic.isNotBlank())
+                                        pair.first to pair.second.copy(pic = old.pic,
+                                            picReferer = pair.second.picReferer
+                                                .ifBlank { old.picReferer })
+                                    else pair
+                                }
+                                scheduleEnrich()
                             }
+                            doneSites++
                         }
-                        withContext(Dispatchers.Main) { doneSites++ }
                     }
                 }
             }.awaitAll()
         }
         loading = false
-        ScreenCache.search[cacheKey] = ScreenCache.SearchState(results, failedSites,
-            searchGridState.firstVisibleItemIndex, searchGridState.firstVisibleItemScrollOffset)
+        scheduleEnrich()
+        // 只缓存非空结果；空结果不落缓存，下次进/点重试重新拉
+        if (results.isNotEmpty()) {
+            ScreenCache.search[cacheKey] = ScreenCache.SearchState(results, failedSites,
+                searchGridState.firstVisibleItemIndex,
+                searchGridState.firstVisibleItemScrollOffset)
+        } else ScreenCache.search.remove(cacheKey)
     }
     LaunchedEffect(searchGridState) {
         snapshotFlow { searchGridState.firstVisibleItemIndex to searchGridState.firstVisibleItemScrollOffset }
@@ -1821,21 +1987,28 @@ fun SearchScreen(
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← 返回") }
-            Text("搜索：$keyword", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text("搜索：$keyword", fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false))
             Spacer(Modifier.width(10.dp))
-            if (loading) Text("已搜 $doneSites/$totalSites 站点…", fontSize = 13.sp,
+            if (loading) Text("已搜 $doneSites/$totalSites 站点 · 已出 ${results.size} 条…",
+                fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
             else Text("共 ${results.size} 条" +
                 if (failedSites > 0) "（$failedSites 个站点超时/失败已跳过）" else "",
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+            if (!loading) {
+                Spacer(Modifier.width(6.dp))
+                Chip("重新搜索") { retryTick++ }
+            }
         }
         if (loading) {
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(20.dp))
                 Spacer(Modifier.width(10.dp))
-                Text("正在跨站点搜索「$keyword」，结果会陆续出现…", fontSize = 14.sp)
+                Text("正在全站搜索「$keyword」，哪站先回来先显示…", fontSize = 14.sp)
             }
             Spacer(Modifier.height(8.dp))
             LinearProgressIndicator(
@@ -1849,8 +2022,13 @@ fun SearchScreen(
         } else if (totalSites == 0) {
             Text("当前配置没有可搜索的站点。去设置换一个可用源，或恢复已删站点再搜。")
         } else if (results.isEmpty() && !loading) {
-            Text("没有搜到「$keyword」。换个关键词试试，或去设置换可用源再搜" +
-                if (failedSites > 0) "（本次 $failedSites 个站点超时/失败）" else "" + "。")
+            Column {
+                Text("没有搜到「$keyword」（已全站搜 $totalSites 站" +
+                    if (failedSites > 0) "，$failedSites 站超时/失败" else "" +
+                    "）。换个关键词，或点重新搜索再拉一次。")
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = { retryTick++ }) { Text("重新搜索") }
+            }
         } else {
             LazyVerticalGrid(
                 state = searchGridState,
@@ -1858,13 +2036,17 @@ fun SearchScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                items(results, key = { it.first.key + it.second.id + it.second.name }) { (site, vod) ->
+                items(results, key = { it.first.key + "|" + it.second.id + "|" + it.second.name }) { (site, vod) ->
                     Column {
+                        // 点结果进详情（详情再拉线路集数播放）；TV 焦点
+                        // 高对比在 VodCard 内（放大+粗白边），增量追加
+                        // 不重排已有项，焦点不回弹
                         VodCard(vod, isTv, siteReferer(site)) { onVod(site, vod) }
                         val lineCount = searchTriples.count {
                             Fusion.dedupeKey(it.second) == Fusion.dedupeKey(vod) }
                         Text(site.name + if (lineCount > 1) " · $lineCount 条线路" else "",
-                            fontSize = 11.sp,
+                            fontSize = 11.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
                     }
                 }
@@ -3722,7 +3904,7 @@ fun PushReceiveScreen(onPush: (String) -> String, onBack: () -> Unit) {
         item {
             Text("扫码打不开时逐项检查：①手机和电视连同一个 Wi-Fi（手机别用流量、别连访客网络）；" +
                 "②路由器开了 AP 隔离/访客隔离或防火墙会挡局域网互访，关掉隔离或换主 Wi-Fi；" +
-                "③微信扫码打不开/选不了文件，换手机自带浏览器扫码或手动输入上面地址，" +
+                "③扫码软件打不开/选不了文件，换手机自带浏览器扫码或手动输入上面地址，" +
                 "或用手机影视盒子「扫码导入」扫；④电视推送页要保持打开，关掉后地址失效。",
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))

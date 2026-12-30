@@ -560,8 +560,9 @@ object CmsApi {
         return base + sep + qs
     }
 
-    private fun fetchJson(site: Site, params: Map<String, String>): JSONObject {
-        val raw = Http.get(buildUrl(site, params))
+    private fun fetchJson(site: Site, params: Map<String, String>,
+                          timeoutMs: Int = 15000): JSONObject {
+        val raw = Http.get(buildUrl(site, params), timeoutMs)
         return JSONObject(ConfigParser.stripComments(raw).trim().trimStart('﻿'))
     }
 
@@ -728,9 +729,10 @@ object CmsApi {
     }
 
     /** Home: categories + latest list (列表无图时自动批量补详情图回填). */
-    fun home(site: Site, spider: String = "", enrich: Boolean = true): Pair<List<Category>, List<Vod>> {
+    fun home(site: Site, spider: String = "", enrich: Boolean = true,
+             timeoutMs: Int = 15000): Pair<List<Category>, List<Vod>> {
         val (cats, vods) = when (site.type) {
-            1 -> parseList(fetchJson(site, mapOf("ac" to "list", "pg" to "1")), site.api)
+            1 -> parseList(fetchJson(site, mapOf("ac" to "list", "pg" to "1"), timeoutMs), site.api)
             0 -> XmlCms.home(site)
             3 -> SiteEngine.home(site, spider)
             else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
@@ -738,17 +740,21 @@ object CmsApi {
         return cats to if (enrich) enrichPics(site, vods, spider) else vods
     }
 
-    fun category(site: Site, typeId: String, page: Int, spider: String = ""): List<Vod> {
+    fun category(site: Site, typeId: String, page: Int, spider: String = "",
+                 enrich: Boolean = true, timeoutMs: Int = 15000): List<Vod> {
         val vods = when (site.type) {
             1 -> parseList(
-                fetchJson(site, mapOf("ac" to "list", "t" to typeId, "pg" to page.toString())),
+                fetchJson(site, mapOf("ac" to "list", "t" to typeId, "pg" to page.toString()),
+                    timeoutMs),
                 site.api
             ).second
             0 -> XmlCms.category(site, typeId, page)
             3 -> SiteEngine.category(site, spider, typeId, page)
             else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
         }
-        return enrichPics(site, vods, spider)
+        // 融合聚合传 enrich=false 先出内容，海报后台批量补图回填，
+        // 不让补图请求把整站拖过时限被丢弃（分类白屏根因之一）
+        return if (enrich) enrichPics(site, vods, spider) else vods
     }
 
     fun detail(site: Site, vodId: String, spider: String = ""): Vod {
@@ -764,20 +770,34 @@ object CmsApi {
         return vod
     }
 
-    fun search(site: Site, keyword: String, spider: String = ""): List<Vod> {
+    // 搜索先出结果不补海报（enrich=false）：补图是额外批量详情请求，
+    // 堵在单站超时里会把慢站整站丢弃、结果迟迟不上屏；海报由搜索页
+    // 后台 enrichMissing 回填（带 Referer/持久缓存，见 Fusion）。
+    // type1 先 ac=list 快搜（只回 id/名），空了再 ac=detail 兜底，
+    // 不再每站先打慢的 detail 接口。单请求短超时，慢站不拖整页。
+    fun search(site: Site, keyword: String, spider: String = "",
+               enrich: Boolean = false, timeoutMs: Int = 10000): List<Vod> {
         val vods = when (site.type) {
             1 -> {
-                val byDetail = runCatching {
-                    parseList(fetchJson(site, mapOf("ac" to "detail", "wd" to keyword)), site.api).second
+                val byList = runCatching {
+                    parseList(fetchJson(site, mapOf("ac" to "list", "wd" to keyword),
+                        timeoutMs), site.api).second
                 }.getOrDefault(emptyList())
-                if (byDetail.isNotEmpty()) byDetail
-                else parseList(fetchJson(site, mapOf("ac" to "list", "wd" to keyword)), site.api).second
+                if (byList.isNotEmpty()) byList
+                else runCatching {
+                    parseList(fetchJson(site, mapOf("ac" to "detail", "wd" to keyword),
+                        timeoutMs), site.api).second
+                }.getOrDefault(emptyList())
             }
             0 -> XmlCms.search(site, keyword)
             3 -> SiteEngine.search(site, spider, keyword)
             else -> emptyList()
         }
-        return enrichPics(site, vods, spider)
+        // 先用持久海报缓存垫图（不发请求），缺图后台再补
+        val cached = vods.map { v ->
+            if (v.pic.isBlank() && v.id.isNotBlank())
+                PicCache.get(site, v.id)?.let { v.copy(pic = it) } ?: v else v }
+        return if (enrich) enrichPics(site, cached, spider) else cached
     }
 
     fun defaultHeaders(site: Site): Map<String, String> {

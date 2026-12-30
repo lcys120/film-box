@@ -69,83 +69,202 @@ else -> ms
 }
 }
 
+/** 聚合结果：items 去重列表，okSites 出内容的站数，diag 失败诊断（本地显示），
+* fallbackOnly=true 表示只有推荐兜底内容、没有该分类专属内容（不落该分类缓存）。 */
+data class AggResult(
+val items: List<Pair<Site, Vod>>,
+val okSites: Int,
+val diag: String,
+val fallbackOnly: Boolean
+)
+
+/** 分类名同义词：各站叫法不一，只认「电影」两个字会漏掉大半站 */
+private fun synonyms(keyword: String): List<String> = when (keyword) {
+"电影" -> listOf("电影", "影片", "院线", "电影片")
+"电视剧" -> listOf("电视剧", "连续剧", "剧集", "电视")
+"综艺" -> listOf("综艺", "真人秀")
+"动漫" -> listOf("动漫", "动画", "番剧")
+"短剧" -> listOf("短剧", "微短剧")
+else -> listOf(keyword)
+}
+
 /**
-* 首页聚合（增量）：候选池取按健康速度排的前 48 站、并发 16、最快的先跑，
-* 哪站先回来先通过 onPartial 出内容，不等全站；单站 6 秒没回来就跳过，
-* 失败站记健康 -1 下次排最后、不拖整页；凑够 10 站或 20 秒到点就收尾，
-* 其余后台取消。阻塞式 HTTP 取消不掉，所以聚合跑在独立作用域里，
-* 到点直接返回已到内容，不 join 卡住的线程（旧版 awaitAll 等最慢站，
-* 121 站时整页超时没内容就是这么来的）。
-* keyword 为空拉推荐，否则找各站匹配分类拉列表。
-* 返回 去重后列表 to 成功站数。
+* 单站取内容，永不轻易放弃：
+* - 推荐：首页列表，空了再逐个试前几个分类；
+* - 分类：同义词匹配分类逐个试（最多 3 个），全空/无匹配就回退该站
+*   首页推荐列表（优先留类型对得上的），保证有内容先上屏；
+* - 分类请求不补海报（enrich=false）、短超时，先出内容后台补图。
+* 返回 列表 to (失败/兜底原因 to 是否兜底内容)。
+*/
+private fun fetchSite(
+config: BoxConfig, site: Site, keyword: String, timeoutMs: Int = 8000
+): Pair<List<Vod>, Pair<String, Boolean>> {
+val (cats, homeList) = CmsApi.home(site, config.spider, enrich = false,
+timeoutMs = timeoutMs)
+fun catList(cat: Category): List<Vod> = runCatching {
+CmsApi.category(site, cat.id, 1, config.spider, enrich = false,
+timeoutMs = timeoutMs)
+}.getOrDefault(emptyList())
+if (keyword.isBlank()) {
+if (homeList.isNotEmpty()) return homeList to ("" to false)
+for (cat in cats.take(3)) {
+val v = catList(cat)
+if (v.isNotEmpty()) return v to ("" to false)
+}
+return emptyList<Vod>() to ("首页和分类都为空" to false)
+}
+val syn = synonyms(keyword)
+val matched = cats.filter { c -> syn.any { it in c.name } }
+.sortedWith(compareBy<Category> { if (it.name == keyword) 0 else 1 }
+.thenBy { it.name.length })
+for (cat in matched.take(3)) {
+val v = catList(cat)
+if (v.isNotEmpty()) return v to ("" to false)
+}
+if (homeList.isNotEmpty()) {
+val typed = homeList.filter { v -> syn.any { it in v.typeName } }
+return (typed.ifEmpty { homeList }) to
+((if (matched.isEmpty()) "无匹配分类" else "分类为空") + "，已用推荐兜底" to true)
+}
+return emptyList<Vod>() to
+((if (matched.isEmpty()) "无匹配分类且首页为空" else "分类和首页都为空") to false)
+}
+
+/**
+* 首页聚合（增量+兜底）：按健康速度排序分波试站（每波 48 站、并发 16），
+* 哪站先回来先通过 onPartial 出内容；一波没凑够专属内容就继续试剩下的站，
+* 直到出内容或全部试完——不再只试前 48 站就报没内容（121 站只试 48 站、
+* 又把超 6 秒回来的整站丢弃，是电视上分类白屏的根因）。
+* 慢站内容照收（健康记录耗时，下次自动靠后），单波时限 25 秒、
+* 总时限 75 秒，内容已上屏时后台继续补；全波都空再逐站单试首页长超时。
+* keyword 为空拉推荐，否则拉分类、空了回退推荐兜底（见 fetchSite）。
 */
 suspend fun aggregateHome(
 config: BoxConfig,
 sites: List<Site>,
 keyword: String,
-maxSites: Int = 48,
 onPartial: suspend (List<Pair<Site, Vod>>, Int) -> Unit = { _, _ -> },
 onSite: (Site, Long, Boolean) -> Unit = { _, _, _ -> }
-): Pair<List<Pair<Site, Vod>>, Int> {
-val targets = sites.take(maxSites)
-if (targets.isEmpty()) return emptyList<Pair<Site, Vod>>() to 0
-val gate = kotlinx.coroutines.sync.Semaphore(16)
+): AggResult {
+if (sites.isEmpty()) return AggResult(emptyList(), 0, "没有可用站点", false)
 val mutex = kotlinx.coroutines.sync.Mutex()
 val allItems = mutableListOf<Triple<Site, Vod, Long>>()
-var okSites = 0
+var realOk = 0
+var fallbackOk = 0
+var tried = 0
+val failReasons = mutableMapOf<String, Int>()
+var firstError = ""
+val overallStart = System.currentTimeMillis()
+fun diag(): String {
+val fails = failReasons.entries.sortedByDescending { it.value }
+.joinToString("、") { "${it.key} ${it.value} 站" }
+return "试了 $tried/${sites.size} 站：分类内容 $realOk 站" +
+(if (fallbackOk > 0) "、推荐兜底 $fallbackOk 站" else "") +
+(if (fails.isNotBlank()) "；没出内容：$fails" else "") +
+(if (firstError.isNotBlank()) "（例：$firstError）" else "")
+}
+var offset = 0
+while (offset < sites.size) {
+val chunk = sites.subList(offset, minOf(offset + 48, sites.size))
+offset += chunk.size
+val gate = kotlinx.coroutines.sync.Semaphore(16)
 var finished = 0
 val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
 val scope = kotlinx.coroutines.CoroutineScope(
 kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
-val startedAt = System.currentTimeMillis()
-targets.forEach { site ->
+val waveStart = System.currentTimeMillis()
+try {
+chunk.forEach { site ->
 scope.launch {
 gate.withPermit {
 if (stopped.get()) return@withPermit
 val start = System.currentTimeMillis()
-val vods = runCatching {
-if (keyword.isBlank()) {
-val (cats, list) = CmsApi.home(site, config.spider, enrich = false)
-if (list.isNotEmpty()) list
-else cats.firstOrNull()?.let {
-CmsApi.category(site, it.id, 1, config.spider)
-} ?: emptyList()
-} else {
-val (cats, _) = CmsApi.home(site, config.spider, enrich = false)
-val cat = cats.firstOrNull { keyword in it.name }
-?: site.categories.firstOrNull { keyword in it }
-?.let { name -> cats.firstOrNull { it.name == name } }
-if (cat == null) emptyList()
-else CmsApi.category(site, cat.id, 1, config.spider)
+var reason = ""
+var fallback = false
+val vods = try {
+val (v, rf) = fetchSite(config, site, keyword)
+reason = rf.first; fallback = rf.second; v
+} catch (e: Exception) {
+reason = when {
+e is java.net.SocketTimeoutException ||
+e.message?.contains("timed out", true) == true -> "超时"
+e.message?.startsWith("HTTP") == true -> e.message!!
+e is java.net.UnknownHostException -> "域名解析失败"
+e is java.net.ConnectException -> "连不上"
+else -> (e.message ?: e.javaClass.simpleName).take(40)
 }
-}.getOrDefault(emptyList())
+emptyList()
+}
 val ms = System.currentTimeMillis() - start
 if (stopped.get()) return@withPermit
-// 单站超 6 秒才回来算超时跳过，不让慢站拖整页（内容下次靠健康排序靠后）
-val usable = if (ms > 6000) emptyList() else vods.filter { it.name.isNotBlank() }
+val usable = vods.filter { it.name.isNotBlank() }
 onSite(site, ms, usable.isNotEmpty())
 mutex.withLock {
-finished++
+finished++; tried++
 if (usable.isNotEmpty()) {
-okSites++
+if (fallback) fallbackOk++ else realOk++
 allItems += usable.map { Triple(site, it, ms) }
-if (!stopped.get()) onPartial(dedupe(allItems), okSites)
+if (!stopped.get()) onPartial(dedupe(allItems), realOk + fallbackOk)
+} else {
+val key = when {
+reason.startsWith("超时") -> "超时"
+reason.startsWith("HTTP") -> reason
+reason.contains("无匹配分类") -> "无匹配分类"
+reason.contains("为空") -> "返回为空"
+else -> reason.take(24)
+}
+failReasons[key] = (failReasons[key] ?: 0) + 1
+if (firstError.isBlank() && reason.isNotBlank())
+firstError = "${site.name}：$reason"
 }
 }
 }
 }
 }
-// 等待收尾条件：全部完成 / 凑够 10 站 / 已有 6 站且等满 8 秒 / 总时限 20 秒
 while (true) {
-val elapsed = System.currentTimeMillis() - startedAt
-val (fin, ok) = mutex.withLock { finished to okSites }
-if (fin >= targets.size || ok >= 10 || (ok >= 6 && elapsed > 8000) ||
-elapsed > 20000) break
+val waveElapsed = System.currentTimeMillis() - waveStart
+val (fin, rok, fok) = mutex.withLock {
+Triple(finished, realOk, fallbackOk) }
+if (fin >= chunk.size || rok >= 10 ||
+(rok >= 6 && waveElapsed > 8000) ||
+(rok >= 3 && waveElapsed > 15000) ||
+waveElapsed > 25000) break
 kotlinx.coroutines.delay(150)
 }
+} finally {
 stopped.set(true)
 scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
-return mutex.withLock { dedupe(allItems) to okSites }
+}
+val rok = mutex.withLock { realOk }
+if (rok >= 4) break
+if (System.currentTimeMillis() - overallStart > 75000) break
+// 专属内容不够：继续下一波试剩下的站，兜底内容已先上屏不白等
+}
+// 全波都空：按速度顺序逐站单试首页（长超时），出一站内容就停
+if (mutex.withLock { allItems.isEmpty() }) {
+for (site in sites.take(24)) {
+if (System.currentTimeMillis() - overallStart > 110000) break
+val start = System.currentTimeMillis()
+val vods = runCatching {
+fetchSite(config, site, "", timeoutMs = 12000).first
+}.getOrDefault(emptyList()).filter { it.name.isNotBlank() }
+mutex.withLock { tried++ }
+onSite(site, System.currentTimeMillis() - start, vods.isNotEmpty())
+if (vods.isNotEmpty()) {
+mutex.withLock {
+fallbackOk++
+allItems += vods.map {
+Triple(site, it, System.currentTimeMillis() - start) }
+}
+onPartial(dedupe(allItems), 1)
+break
+}
+}
+}
+return mutex.withLock {
+AggResult(dedupe(allItems), realOk + fallbackOk, diag(),
+fallbackOnly = realOk == 0 && fallbackOk > 0)
+}
 }
 
 /**
