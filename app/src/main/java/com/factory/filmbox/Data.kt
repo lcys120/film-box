@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -1004,7 +1005,12 @@ object LiveParser {
 }
 
 /** All persistence is local SharedPreferences JSON. No account, no cloud. */
+data class LiveChannelCache(
+    val sourceName: String, val group: String?, val channels: List<Channel>, val at: Long
+)
+
 class Store(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
         context.getSharedPreferences("filmbox", Context.MODE_PRIVATE)
 
@@ -1196,6 +1202,66 @@ class Store(context: Context) {
         val keep = prefs.getString("live_health", "")!!.split("\n")
             .filter { it.isNotBlank() && it.substringBefore("\t") !in urls }
         prefs.edit().putString("live_health", keep.joinToString("\n")).apply()
+    }
+
+    // ---- 直播频道持久化缓存：冷启动/返回直播页先秒显上次频道与分组，后台再刷新 ----
+    private fun liveCacheFile(sourceUrl: String): File {
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(sourceUrl.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return File(File(appContext.filesDir, "live-cache").apply { mkdirs() }, "$hash.json")
+    }
+
+    fun saveLiveChannelCache(sourceUrl: String, sourceName: String,
+                             group: String?, channels: List<Channel>) {
+        if (sourceUrl.isBlank() || channels.isEmpty()) return
+        runCatching {
+            val json = JSONObject().apply {
+                put("name", sourceName); put("group", group ?: "")
+                put("at", System.currentTimeMillis())
+                put("channels", JSONArray().apply {
+                    channels.take(6000).forEach { ch -> put(JSONObject().apply {
+                        put("g", ch.group); put("n", ch.name); put("u", ch.url)
+                        put("logo", ch.logo)
+                        put("urls", JSONArray(ch.urls))
+                    }) }
+                })
+            }
+            val file = liveCacheFile(sourceUrl)
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(json.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) { tmp.copyTo(file, overwrite = true); tmp.delete() }
+        }
+    }
+
+    fun loadLiveChannelCache(sourceUrl: String): LiveChannelCache? {
+        if (sourceUrl.isBlank()) return null
+        return runCatching {
+            val file = liveCacheFile(sourceUrl)
+            if (!file.exists()) return null
+            val json = JSONObject(file.readText(Charsets.UTF_8))
+            val arr = json.optJSONArray("channels") ?: return null
+            val channels = buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val u = o.optString("u").trim()
+                    if (u.isBlank()) continue
+                    val urlsArr = o.optJSONArray("urls")
+                    val urls = buildList {
+                        if (urlsArr != null) for (j in 0 until urlsArr.length()) {
+                            val x = urlsArr.optString(j).trim()
+                            if (x.isNotBlank()) add(x)
+                        }
+                    }.ifEmpty { listOf(u) }
+                    add(Channel(o.optString("g").ifBlank { "直播" },
+                        o.optString("n").ifBlank { "频道" }, u,
+                        o.optString("logo"), urls))
+                }
+            }
+            if (channels.isEmpty()) null else LiveChannelCache(
+                json.optString("name"), json.optString("group").ifBlank { null },
+                channels, json.optLong("at"))
+        }.getOrNull()
     }
 
     /** 旧版只存了地址列表，迁移成带名字的直播源条目 */

@@ -51,6 +51,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -219,7 +220,7 @@ fun FilmBoxRoot(isTv: Boolean) {
 }
 
 @Composable
-fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () -> Unit) {
+fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, isTv: Boolean = false, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var progress by remember { mutableStateOf<Int?>(null) }
@@ -229,11 +230,13 @@ fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () 
     var downloaded by remember { mutableStateOf<java.io.File?>(null) }
     var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var cancelled by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    var autoRetried by remember { mutableStateOf(false) }
     val laterFocus = remember { FocusRequester() }
     val confirmFocus = remember { FocusRequester() }
     fun startDownload() {
         if (progress != null || downloaded != null) return
-        cancelled = false
+        cancelled = false; failed = false
         progress = 0; msg = null
         job = scope.launch {
             try {
@@ -244,10 +247,20 @@ fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () 
                 }
                 progress = null
                 msg = "新版已自动下载好，点「立即安装」升级（系统会让你确认）。"
+                runCatching { confirmFocus.requestFocus() }
             } catch (e: Exception) {
                 progress = null
-                if (!cancelled)
-                    msg = "自动下载失败：${e.message ?: "网络问题"}。可点重试，不影响继续看。"
+                if (!cancelled && !autoRetried) {
+                    // 失败自动重试一次，再失败才等用户点重试，并报清原因
+                    autoRetried = true
+                    msg = "下载失败：${e.message ?: "网络问题"}。正在自动重试一次…"
+                    delay(2500)
+                    if (!cancelled) startDownload()
+                } else if (!cancelled) {
+                    failed = true
+                    msg = "下载失败：${e.message ?: "网络问题"}。点「重试下载」再试，不影响继续看。"
+                    runCatching { confirmFocus.requestFocus() }
+                }
             }
         }
     }
@@ -260,21 +273,36 @@ fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () 
     LaunchedEffect(info.version) {
         if (autoDownload) startDownload()
         // TV 遥控器：焦点先落「下载并安装/立即安装」，方向键可切到以后再说
+        delay(350)
         runCatching { confirmFocus.requestFocus() }
     }
     AlertDialog(
         onDismissRequest = { later() },
-        title = { Text("发现新版 v${info.version}") },
+        title = { Text("发现新版 v${info.version}", fontSize = if (isTv) 26.sp else 20.sp) },
         text = {
             Column {
                 Text(info.notes.ifBlank { "有新版本可用，建议更新。" }, fontSize = 13.sp)
                 progress?.let {
                     Spacer(Modifier.height(12.dp))
-                    LinearProgressIndicator(progress = { it / 100f }, Modifier.fillMaxWidth())
+                    // TV 大进度条 + 大百分比 + 速度，沙发上看得清
+                    if (isTv) {
+                        Text("$it%", fontSize = 44.sp, fontWeight = FontWeight.Bold,
+                            color = Color(0xFFF5B544))
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    LinearProgressIndicator(
+                        progress = { it / 100f },
+                        Modifier.fillMaxWidth().height(if (isTv) 18.dp else 8.dp)
+                            .clip(RoundedCornerShape(9.dp)))
+                    val speedText = when {
+                        speedKBps >= 1024 -> "%.1f MB/s".format(speedKBps / 1024.0)
+                        speedKBps > 0 -> "$speedKBps KB/s"
+                        else -> ""
+                    }
                     Text("下载中 $it%" +
-                        (if (speedKBps > 0) " · ${speedKBps} KB/s" else "") +
+                        (if (speedText.isNotBlank()) " · $speedText" else "") +
                         (if (channel.isNotBlank()) " · $channel" else ""),
-                        fontSize = 12.sp)
+                        fontSize = if (isTv) 18.sp else 13.sp)
                 }
                 msg?.let { Spacer(Modifier.height(8.dp)); Text(it, fontSize = 13.sp) }
             }
@@ -290,14 +318,21 @@ fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, onDismiss: () 
                         if (hint != null) msg = hint else onDismiss()
                     } else startDownload()
                 }
-            ) { Text(if (downloaded != null) "立即安装" else "下载并安装") }
+            ) { Text(
+                when {
+                    downloaded != null -> "立即安装"
+                    failed -> "重试下载"
+                    progress != null -> "下载中…"
+                    else -> "下载并安装"
+                },
+                fontSize = if (isTv) 20.sp else 15.sp) }
         },
         dismissButton = {
             // 下载中也能点：旧版这里被禁用，点了没反应
             TextButton(
                 modifier = Modifier.heightIn(min = 48.dp).focusRequester(laterFocus),
                 onClick = { later() }
-            ) { Text("以后再说") }
+            ) { Text("以后再说", fontSize = if (isTv) 20.sp else 15.sp) }
         }
     )
 }
@@ -340,7 +375,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
     // 发现新版立即弹窗（播放中先攒着，退出播放再弹，不打断看片）
     LaunchedEffect(Unit) {
         if (store.autoUpdate) {
-            delay(2500)
+            delay(800)
             for (attempt in 0..2) {
                 try {
                     val info = withContext(Dispatchers.IO) { AppUpdate.check(appContext) }
@@ -353,7 +388,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                 } catch (e: Exception) {
                     store.lastUpdateCheckAt = System.currentTimeMillis()
                     store.lastUpdateCheckMsg = "检查失败：${e.message ?: "网络问题"}"
-                    if (attempt < 2) delay(if (attempt == 0) 15000 else 45000)
+                    if (attempt < 2) delay(if (attempt == 0) 8000 else 20000)
                 }
             }
         }
@@ -541,7 +576,7 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
     }
 
     if (screen !is Screen.Play) updateInfo?.let { info ->
-        UpdateDialog(info, autoDownload = true) {
+        UpdateDialog(info, autoDownload = true, isTv = isTv) {
             dismissedUpdateVer = info.version
             store.dismissedUpdateVer = info.version
             store.dismissedUpdateUntil = System.currentTimeMillis() + 24 * 3600 * 1000L
@@ -1966,15 +2001,26 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
     var activeUrl by remember { mutableStateOf(store.activeLiveUrl) }
     val cacheKey = (config?.url ?: "") + "|" + store.activeLiveUrl
     val cachedLive = remember { ScreenCache.live?.takeIf { it.configUrl == cacheKey } }
-    var channels by remember { mutableStateOf(cachedLive?.channels ?: emptyList()) }
+    // 持久化缓存：冷启动先秒显上次频道/分组，后台刷新（旧版只靠内存缓存，
+    // 冷启动/切源都要等拉取+解析完才出频道，TV 上像卡住）
+    val persistedLive = remember {
+        if (cachedLive != null) null else {
+            val entry = store.liveEntries.firstOrNull { it.url == store.activeLiveUrl }
+                ?: store.liveEntries.firstOrNull()
+            entry?.let { store.loadLiveChannelCache(it.url) }
+        }
+    }
+    var channels by remember {
+        mutableStateOf(cachedLive?.channels ?: persistedLive?.channels ?: emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var sourceName by remember { mutableStateOf(cachedLive?.sourceName ?: "") }
-    var group by remember { mutableStateOf(cachedLive?.group) }
+    var sourceName by remember {
+        mutableStateOf(cachedLive?.sourceName ?: persistedLive?.sourceName ?: "") }
+    var group by remember { mutableStateOf(cachedLive?.group ?: persistedLive?.group) }
     var programmes by remember { mutableStateOf(cachedLive?.programmes ?: emptyList()) }
     var channelKeyword by remember { mutableStateOf("") }
     var favorites by remember { mutableStateOf(store.liveFavorites) }
-    var speeds by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var speeds by remember { mutableStateOf(store.channelSpeeds(store.activeLiveUrl)) }
     var sortBySpeed by remember { mutableStateOf(false) }
     var liveMsg by remember { mutableStateOf<String?>(null) }
     var liveBusy by remember { mutableStateOf(false) }
@@ -1986,6 +2032,11 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
             (config?.url ?: "") + "|" + store.activeLiveUrl, channels, group,
             sourceName, programmes, liveGridState.firstVisibleItemIndex,
             liveGridState.firstVisibleItemScrollOffset)
+        // 同步落盘，下次冷启动秒显（后台写，不卡界面）
+        val url = store.activeLiveUrl; val name = sourceName
+        val g = group; val chs = channels
+        if (url.isNotBlank() && chs.isNotEmpty())
+            scope.launch(Dispatchers.IO) { store.saveLiveChannelCache(url, name, g, chs) }
     }
     LaunchedEffect(liveGridState) {
         snapshotFlow { liveGridState.firstVisibleItemIndex to liveGridState.firstVisibleItemScrollOffset }
@@ -2005,8 +2056,20 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
         }
     }
 
+    fun withContextCache(entry: LiveEntry): LiveChannelCache? =
+        store.loadLiveChannelCache(entry.url)
+
     fun loadLive(entry: LiveEntry, silent: Boolean = false) {
-        if (!silent) loading = true
+        // 先秒显该源上次缓存的频道/分组，再后台刷新；刷新无变化不替换列表
+        if (channels.isEmpty() || activeUrl != entry.url) {
+            val persisted = withContextCache(entry)
+            if (persisted != null) {
+                channels = persisted.channels
+                if (!silent) group = persisted.group
+                speeds = store.channelSpeeds(entry.url)
+            }
+        }
+        if (!silent && channels.isEmpty()) loading = true
         error = null; sourceName = entry.name; activeUrl = entry.url
         scope.launch {
             val start = System.currentTimeMillis()
@@ -2020,8 +2083,10 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                     store.saveLiveHealth(entry.url, -1L)
                     if (!silent) error = "「${entry.name}」没解析到频道，换一条直播源试试（右上管理里可切换/检测）"
                 } else {
-                    channels = parsed
-                    if (!silent) group = null
+                    // 后台刷新与当前列表完全一致时不替换，避免整屏重组/焦点跳动
+                    val unchanged = parsed == channels
+                    if (!unchanged) channels = parsed
+                    if (!silent && !unchanged) group = null
                     store.activeLiveUrl = entry.url
                     store.saveLiveHealth(entry.url, System.currentTimeMillis() - start)
                     if (store.liveEntries.any { it.url == entry.url }) {
@@ -2040,6 +2105,8 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                     ) {
                         autoCleanedFor.add(entry.url)
                         scope.launch {
+                            // 延后启动：先让用户选台起播，清理低并发后台跑、播放时让路
+                            delay(20000)
                             liveBusy = true
                             val result = runCatching {
                                 LiveCheck.clean(context, store, listOf(entry)) { liveMsg = it }
@@ -2081,28 +2148,31 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
             ?: store.liveUrls.firstOrNull()?.let { LiveEntry("我的直播源", it) }
         when {
             picked == null -> Unit
-            // 返回直播页秒显缓存频道，后台静默刷新同一条源
-            cachedLive != null && channels.isNotEmpty() -> loadLive(picked, silent = true)
+            // 返回/冷启动秒显缓存频道，后台静默刷新同一条源
+            channels.isNotEmpty() -> loadLive(picked, silent = true)
             else -> loadLive(picked)
         }
     }
 
-    val groups = channels.map { it.group }.distinct()
-    val shown = channels.filter { ch ->
-        (group == null || ch.group == group || (group == "★ 收藏" && ch.url in favorites)) &&
-        (channelKeyword.isBlank() || channelKeyword in ch.name)
-    }.let { list ->
-        if (sortBySpeed) list.sortedWith(
-            compareBy({ (speeds[it.name] ?: Long.MAX_VALUE) < 0 },
-                { speeds[it.name] ?: Long.MAX_VALUE }))
-        else list
+    // 记忆化过滤：切分组只算一次，不随每次重组（测速进度/焦点变化）全表重过滤重排序
+    val groups = remember(channels) { channels.map { it.group }.distinct() }
+    val shown = remember(channels, group, channelKeyword, favorites, sortBySpeed, speeds) {
+        channels.filter { ch ->
+            (group == null || ch.group == group || (group == "★ 收藏" && ch.url in favorites)) &&
+            (channelKeyword.isBlank() || channelKeyword in ch.name)
+        }.let { list ->
+            if (sortBySpeed) list.sortedWith(
+                compareBy({ (speeds[it.name] ?: Long.MAX_VALUE) < 0 },
+                    { speeds[it.name] ?: Long.MAX_VALUE }))
+            else list
+        }
     }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     @Composable
-    fun ChannelCard(ch: Channel) {
+    fun ChannelCard(ch: Channel, shownIndex: Int) {
         var focused by remember { mutableStateOf(false) }
-        val epgText = EpgParser.nowNext(programmes, ch.name)
+        val epgText = remember(programmes, ch.name) { EpgParser.nowNext(programmes, ch.name) }
         val focusReq = remember { FocusRequester() }
         // 焦点记忆：从播放返回恢复到上次停留/观看的频道
         LaunchedEffect(Unit) {
@@ -2127,7 +2197,7 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                     onPlay(PlayRequest(
                         title = sourceName.ifBlank { "直播" },
                         episodes = shown.map { it.name to it.url },
-                        index = shown.indexOf(ch).coerceAtLeast(0),
+                        index = shownIndex.coerceAtLeast(0),
                         isLive = true,
                         altUrls = shown.map { it.urls }))
                 }
@@ -2259,10 +2329,10 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     LazyColumn(Modifier.width(if (isTv) 170.dp else 130.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        item { Chip("全部频道", selected = group == null) { group = null; saveLiveCache() } }
+                        item { Chip("全部频道", selected = group == null) { group = null; saveLiveCache(); scope.launch { liveGridState.scrollToItem(0) } } }
                         item { Chip("★ 收藏", selected = group == "★ 收藏") { group = "★ 收藏"; saveLiveCache() } }
                         items(groups) { g ->
-                            Chip(g, selected = group == g) { group = g; saveLiveCache() }
+                            Chip(g, selected = group == g) { group = g; saveLiveCache(); scope.launch { liveGridState.scrollToItem(0) } }
                         }
                     }
                     LazyVerticalGrid(
@@ -2272,7 +2342,7 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        items(shown, key = { it.group + it.name + it.url }) { ch -> ChannelCard(ch) }
+                        itemsIndexed(shown, key = { _, it -> it.group + it.name + it.url }) { idx, ch -> ChannelCard(ch, idx) }
                     }
                 }
             } else {
@@ -2280,7 +2350,7 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     item { Chip("全部", selected = group == null) { group = null; saveLiveCache() } }
                     item { Chip("★ 收藏", selected = group == "★ 收藏") { group = "★ 收藏"; saveLiveCache() } }
-                    items(groups) { g -> Chip(g, selected = group == g) { group = g; saveLiveCache() } }
+                    items(groups) { g -> Chip(g, selected = group == g) { group = g; saveLiveCache(); scope.launch { liveGridState.scrollToItem(0) } } }
                 }
                 LazyVerticalGrid(
                     state = liveGridState,
@@ -2288,7 +2358,7 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(shown, key = { it.group + it.name + it.url }) { ch -> ChannelCard(ch) }
+                    itemsIndexed(shown, key = { _, it -> it.group + it.name + it.url }) { idx, ch -> ChannelCard(ch, idx) }
                 }
             }
             if (shown.isEmpty()) Text("没有符合的频道，换个分组或清空搜索。",
@@ -2925,6 +2995,13 @@ fun SettingsScreen(
                         autoUpd = !autoUpd; store.autoUpdate = autoUpd
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                Text("私人版更新：电视打开下面页面显示二维码，手机扫码选私人安装包推送过来安装；" +
+                    "应用内检查到的公开更新覆盖安装同样保留已保存的源和配置。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+                Spacer(Modifier.height(6.dp))
+                Chip("手机推送安装包到本机") { onPushReceive() }
                 updateMsg?.let {
                     Spacer(Modifier.height(8.dp)); Text(it, fontSize = 13.sp)
                 }
@@ -2935,7 +3012,7 @@ fun SettingsScreen(
                         " · " + store.lastUpdateCheckMsg, fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
                 }
-                foundUpdate?.let { info -> UpdateDialog(info, autoDownload = true) { foundUpdate = null } }
+                foundUpdate?.let { info -> UpdateDialog(info, autoDownload = true, isTv = isTv) { foundUpdate = null } }
             }
         }
         item {
@@ -3129,11 +3206,11 @@ fun ImportScreen(
         item {
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                 .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
-                Text("手机推送配置", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("手机推送配置 / 安装包", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    if (isTv) "点下面按钮，电视显示二维码，手机扫码就能把配置推过来，不用遥控器打字。"
-                    else "电视上点「手机推送配置」显示二维码，用这里的扫码导入扫一下，就能把你的源列表一键推到电视；也可以用手机浏览器扫码粘贴推送。",
+                    if (isTv) "点下面按钮，电视显示二维码，手机扫码就能把配置或安装包（含私人版更新）推过来，不用遥控器打字、不用 U 盘。"
+                    else "电视上点「手机推送配置 / 安装包」显示二维码，用这里的扫码导入扫一下，就能把源列表一键推到电视，或选安装包推送更新；也可以用手机浏览器扫码粘贴/选包推送。",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
                 )
@@ -3333,30 +3410,92 @@ fun ScanQrScreen(onResult: (String) -> Unit, onBack: () -> Unit) {
 
 @Composable
 fun PushReceiveScreen(onPush: (String) -> String, onBack: () -> Unit) {
+    val context = LocalContext.current
     var address by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("等待手机推送…（10 分钟后自动关闭）") }
+    var status by remember { mutableStateOf("等待手机推送…（30 分钟后自动关闭）") }
     var pendingText by remember { mutableStateOf<String?>(null) }
+    var apkReceived by remember { mutableStateOf(0L) }
+    var apkTotal by remember { mutableStateOf(0L) }
+    var pendingApk by remember { mutableStateOf<java.io.File?>(null) }
+    var pendingApkLabel by remember { mutableStateOf("") }
+    var candidates by remember { mutableStateOf<List<String>>(emptyList()) }
+    val installFocus = remember { FocusRequester() }
+    fun startServer(): String = PushServer.start(
+                onPush = { text ->
+                    pendingText = text
+                    status = "已收到手机推送，请在电视上确认导入"
+                    "已发送到电视，请在电视上点「确认导入」"
+                },
+                apkDir = java.io.File(context.cacheDir, "pushed-update"),
+                onApk = { file, name ->
+                    val reject = AppUpdate.inspectPushedApk(context, file)
+                    if (reject != null) {
+                        file.delete()
+                        pendingApk = null
+                        status = "收到安装包但校验未通过：$reject"
+                        "电视校验未通过：$reject"
+                    } else {
+                        val ver = AppUpdate.pushedApkVersion(context, file)
+                        pendingApk = file
+                        pendingApkLabel = "$name · v$ver · ${file.length() / 1024 / 1024} MB"
+                        status = "安装包已接收并校验通过，请在电视上确认安装（覆盖升级保留已保存的源和配置）"
+                        "已送达电视并校验通过，请在电视上点「确认安装」"
+                    }
+                },
+                onApkProgress = { received, total ->
+                    apkReceived = received; apkTotal = total
+                    if (received < total)
+                        status = "正在接收手机推送的安装包…"
+                },
+                preferredIp = PushServer.wifiIp(context)
+            )
     DisposableEffect(Unit) {
-        address = runCatching {
-            PushServer.start { text ->
-                pendingText = text
-                status = "已收到手机推送，请在电视上确认导入"
-                "已发送到电视，请在电视上点「确认导入」"
+        // 保活：前台服务 + 唤醒/Wi-Fi 锁 + 屏幕常亮，防系统杀服务导致扫码打不开
+        startPushKeepAlive(context)
+        val activity = context as? android.app.Activity
+        activity?.window?.addFlags(
+            android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        address = runCatching { startServer() }
+            .getOrElse { "启动失败：${it.message ?: it.javaClass.simpleName}" }
+        candidates = PushServer.addressCandidates
+        if (address.contains("127.0.0.1"))
+            status = "电视没连上局域网（没拿到局域网地址），请先把电视连上家里 Wi-Fi 或网线，再打开本页。"
+        onDispose {
+            PushServer.stop()
+            stopPushKeepAlive(context)
+            activity?.window?.clearFlags(
+                android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+    // 看门狗：服务意外停止自动重启并刷新二维码地址
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(5000)
+            if (address.startsWith("http") && !PushServer.isRunning) {
+                address = runCatching { startServer() }.getOrDefault(address)
+                candidates = PushServer.addressCandidates
+                status = "推送服务已自动恢复，请重新扫码（地址可能已变化）"
             }
-        }.getOrElse { "启动失败：${it.message ?: it.javaClass.simpleName}" }
-        onDispose { PushServer.stop() }
+        }
+    }
+    LaunchedEffect(pendingApk) {
+        if (pendingApk != null) {
+            delay(300)
+            runCatching { installFocus.requestFocus() }
+        }
     }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onBack) { Text("← 返回") }
-                Text("手机推送配置", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text("手机推送配置 / 安装包", fontSize = 20.sp, fontWeight = FontWeight.Bold)
             }
         }
         item {
-            Text("手机和电视连同一个 Wi-Fi。用手机影视盒子「扫码导入」扫下面的码一键推送，" +
-                "或用手机浏览器扫码打开页面粘贴推送。只走局域网，不上传云端。",
+            Text("手机和电视连同一个 Wi-Fi。用手机影视盒子「扫码导入」扫下面的码，" +
+                "可一键推送配置，或选安装包（含私人版）推送更新到电视安装；" +
+                "也可以用手机浏览器扫码打开页面粘贴配置 / 选包推送。只走局域网，不上传云端。",
                 fontSize = 14.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f))
         }
@@ -3369,11 +3508,60 @@ fun PushReceiveScreen(onPush: (String) -> String, onBack: () -> Unit) {
                             .background(Color.White).padding(8.dp))
                 }
             }
-            item { Text(address, fontSize = 15.sp, fontWeight = FontWeight.Bold) }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("扫不开时在手机浏览器手动输入：", fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f))
+                    Text(address, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                        color = Color(0xFFF5B544))
+                    candidates.drop(1).forEach { alt ->
+                        Text("备用地址：$alt", fontSize = 14.sp)
+                    }
+                }
+            }
         } else if (address.isNotBlank()) {
             item { Text(address, color = MaterialTheme.colorScheme.error) }
         }
-        item { Text(status, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary) }
+        item { Text(status, fontSize = 15.sp, color = MaterialTheme.colorScheme.primary) }
+        if (apkTotal > 0 && apkReceived < apkTotal) {
+            item {
+                val pct = (apkReceived * 100 / apkTotal).toInt()
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("接收安装包 $pct% · ${apkReceived / 1024 / 1024} / ${apkTotal / 1024 / 1024} MB",
+                        fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                        color = Color(0xFFF5B544))
+                    LinearProgressIndicator(
+                        progress = { apkReceived.toFloat() / apkTotal },
+                        Modifier.fillMaxWidth().height(18.dp).clip(RoundedCornerShape(9.dp)))
+                }
+            }
+        }
+        if (pendingApk != null) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("待安装：$pendingApkLabel", fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            modifier = Modifier.heightIn(min = 52.dp)
+                                .focusRequester(installFocus),
+                            onClick = {
+                                val hint = AppUpdate.install(context, pendingApk!!)
+                                status = hint
+                                    ?: "已调起系统安装，请在系统弹窗里确认安装；装好后源和配置都在。"
+                                if (hint == null) pendingApk = null
+                            }) { Text("确认安装", fontSize = 17.sp) }
+                        Button(
+                            modifier = Modifier.heightIn(min = 52.dp),
+                            onClick = {
+                                pendingApk?.delete(); pendingApk = null
+                                apkReceived = 0; apkTotal = 0
+                                status = "已拒绝这次安装包推送，未安装"
+                            }) { Text("拒绝", fontSize = 17.sp) }
+                    }
+                }
+            }
+        }
         if (pendingText != null) {
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -3386,6 +3574,14 @@ fun PushReceiveScreen(onPush: (String) -> String, onBack: () -> Unit) {
                 }
             }
         }
+        item {
+            Text("扫码打不开时逐项检查：①手机和电视连同一个 Wi-Fi（手机别用流量、别连访客网络）；" +
+                "②路由器开了 AP 隔离/访客隔离或防火墙会挡局域网互访，关掉隔离或换主 Wi-Fi；" +
+                "③微信扫码打不开/选不了文件，换手机自带浏览器扫码或手动输入上面地址，" +
+                "或用手机影视盒子「扫码导入」扫；④电视推送页要保持打开，关掉后地址失效。",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
+        }
         item { Button(onClick = onBack) { Text("关闭推送") } }
     }
 }
@@ -3393,8 +3589,44 @@ fun PushReceiveScreen(onPush: (String) -> String, onBack: () -> Unit) {
 @Composable
 fun PushToTvScreen(pushUrl: String, store: Store, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var status by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
+    var apkSending by remember { mutableStateOf(false) }
+    var apkSent by remember { mutableStateOf(0L) }
+    var apkSize by remember { mutableStateOf(0L) }
+    var apkName by remember { mutableStateOf("") }
+    val apkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null && !apkSending) {
+            var name = "影视盒子安装包.apk"; var size = -1L
+            runCatching {
+                context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val ni = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        val si = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                        if (ni >= 0) c.getString(ni)?.let { name = it }
+                        if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                    }
+                }
+            }
+            apkName = name; apkSize = size.coerceAtLeast(0); apkSent = 0
+            apkSending = true; status = "正在推送安装包「$name」到电视…"
+            scope.launch {
+                status = try {
+                    withContext(Dispatchers.IO) {
+                        pushApkToTv(pushUrl, name, size,
+                            openStream = { context.contentResolver.openInputStream(uri) }
+                        ) { sent, total -> apkSent = sent; if (total > 0) apkSize = total }
+                    }
+                } catch (e: Exception) {
+                    "推送安装包失败：${e.message ?: e.javaClass.simpleName}。" +
+                        "确认手机和电视在同一个 Wi-Fi，电视推送页还开着，再重试。"
+                } finally { apkSending = false }
+            }
+        }
+    }
     val entries = store.sourceEntries
     fun payload(): String {
         if (entries.isEmpty()) return store.activeConfigUrl
@@ -3415,7 +3647,7 @@ fun PushToTvScreen(pushUrl: String, store: Store, onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← 返回") }
-            Text("推送配置到 TV", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("推送配置 / 安装包到 TV", fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         Text(
             if (entries.isNotEmpty())
@@ -3437,6 +3669,23 @@ fun PushToTvScreen(pushUrl: String, store: Store, onBack: () -> Unit) {
                     } finally { sending = false }
                 }
             }) { Text(if (sending) "推送中…" else "一键推送到电视") }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("推送安装包更新到 TV（含私人版）", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+        Text("选手机里的影视盒子安装包推送到电视，电视校验包名/版本/签名后在电视上确认安装，" +
+            "覆盖升级保留电视上已保存的源和配置。安装包只走局域网，不上传云端。",
+            fontSize = 14.sp,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f))
+        Button(enabled = !apkSending, onClick = {
+            apkLauncher.launch(arrayOf("*/*"))
+        }) { Text(if (apkSending) "推送安装包中…" else "选安装包推送到电视") }
+        if (apkSending || (apkSize > 0 && apkSent in 1 until apkSize)) {
+            val pct = if (apkSize > 0) (apkSent * 100 / apkSize).toInt() else 0
+            Text("推送「$apkName」$pct% · ${apkSent / 1024 / 1024} / ${apkSize / 1024 / 1024} MB",
+                fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B544))
+            LinearProgressIndicator(
+                progress = { if (apkSize > 0) apkSent.toFloat() / apkSize else 0f },
+                Modifier.fillMaxWidth().height(12.dp).clip(RoundedCornerShape(6.dp)))
         }
         status?.let { Text(it, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary) }
     }

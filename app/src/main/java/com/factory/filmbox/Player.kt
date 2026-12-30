@@ -105,6 +105,7 @@ object PlayerHolder {
     var url: String = ""
     var softDecode: Boolean = false
     var positionMs: Long = 0
+    var isLive: Boolean = false
 }
 
 /**
@@ -122,7 +123,11 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     var resolvingNext by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(store.defaultSpeed) }
     var error by remember { mutableStateOf<String?>(null) }
-    var showControls by remember { mutableStateOf(true) }
+    // 控制条平时不显示：点中间 OK/菜单键才出现，几秒自动消失，上下键直接换台
+    var showControls by remember { mutableStateOf(false) }
+    var controlsTick by remember { mutableIntStateOf(0) }
+    fun pokeControls() { showControls = true; controlsTick++ }
+    var channelBanner by remember { mutableStateOf<String?>(null) }
     var positionMs by remember { mutableLongStateOf(request.startPositionMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var bufferedMs by remember { mutableLongStateOf(0L) }
@@ -182,18 +187,23 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     }
 
     val player = remember(playerGen) {
-        PlayerHolder.player?.takeIf { PlayerHolder.softDecode == softDecode }?.let { return@remember it }
+        // 播放器复用：同为直播/点播且同解码方式才复用（缓冲策略不同，混用拖慢直播起播）
+        PlayerHolder.player?.takeIf {
+            PlayerHolder.softDecode == softDecode && PlayerHolder.isLive == request.isLive
+        }?.let { return@remember it }
         PlayerHolder.player?.release(); PlayerHolder.player = null; PlayerHolder.url = ""
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(30000)
+            .setConnectTimeoutMs(if (request.isLive) 8000 else 15000)
+            .setReadTimeoutMs(if (request.isLive) 15000 else 30000)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                maxOf(store.bufferSeconds, 60) * 1000,
-                maxOf(store.bufferSeconds * 3, 180) * 1000,
-                800, 1500
+                // 直播低起播缓冲：攒够约 0.4 秒就出画，换台不等大缓冲；点播保持大缓冲抗抖动
+                if (request.isLive) 15000 else maxOf(store.bufferSeconds, 60) * 1000,
+                if (request.isLive) 50000 else maxOf(store.bufferSeconds * 3, 180) * 1000,
+                if (request.isLive) 400 else 800,
+                if (request.isLive) 800 else 1500
             )
             // 保留已播缓冲：回退/拖回已缓冲区间直接播，不重新加载
             .setBackBuffer(120_000, true)
@@ -225,7 +235,84 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             .build().also {
                 PlayerHolder.player = it
                 PlayerHolder.softDecode = softDecode
+                PlayerHolder.isLive = request.isLive
             }
+    }
+
+    val preloadedUrls = remember { mutableSetOf<String>() }
+    var preloadJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    /** 上下换台预加载：后台预热相邻频道的播放列表与首分片（DNS/连接/CDN 缓存），
+     *  真换过去时起播更快；只预热不解码，不抢当前播放带宽（小流量 Range 请求） */
+    fun preloadAdjacent(center: Int) {
+        if (!request.isLive) return
+        val targets = listOf(center - 1, center + 1)
+            .filter { it in episodesState.indices }
+            .map { episodesState[it].second }
+            .filter { it.startsWith("http") && it !in preloadedUrls }
+        if (targets.isEmpty()) return
+        preloadJob?.cancel()
+        preloadJob = scope.launch(Dispatchers.IO) {
+            for (u in targets) {
+                preloadedUrls.add(u)
+                runCatching {
+                    fun head(url: String, maxBytes: Int): String {
+                        var current = url
+                        repeat(4) {
+                            val conn = (java.net.URL(current).openConnection()
+                                as java.net.HttpURLConnection).apply {
+                                connectTimeout = 3000; readTimeout = 3000
+                                instanceFollowRedirects = false
+                                setRequestProperty("User-Agent",
+                                    "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
+                                setRequestProperty("Range", "bytes=0-${maxBytes - 1}")
+                                runCatching {
+                                    val x = java.net.URL(current)
+                                    setRequestProperty("Referer", "${x.protocol}://${x.host}/")
+                                }
+                                headersState.forEach { (k, v) -> setRequestProperty(k, v) }
+                            }
+                            try {
+                                val code = conn.responseCode
+                                if (code in 301..308) {
+                                    val loc = conn.getHeaderField("Location")
+                                        ?: return ""
+                                    current = java.net.URL(java.net.URL(current), loc).toString()
+                                    return@repeat
+                                }
+                                if (code !in 200..299) return ""
+                                val buf = ByteArray(maxBytes)
+                                var total = 0
+                                conn.inputStream.use { input ->
+                                    while (total < maxBytes) {
+                                        val n = input.read(buf, total, maxBytes - total)
+                                        if (n <= 0) break
+                                        total += n
+                                    }
+                                }
+                                return String(buf, 0, total, Charsets.UTF_8)
+                            } finally { conn.disconnect() }
+                        }
+                        return ""
+                    }
+                    val text = head(u, 65536)
+                    if (text.contains("#EXTM3U") || text.contains("#EXT-X-")) {
+                        val seg = text.lineSequence().map { it.trim() }
+                            .firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                        if (seg != null) {
+                            val segUrl = java.net.URL(java.net.URL(u), seg).toString()
+                            // 变体列表再预热一层到分片
+                            val segText = head(segUrl, 65536)
+                            if (segText.contains("#EXT")) {
+                                val real = segText.lineSequence().map { it.trim() }
+                                    .firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                                if (real != null)
+                                    head(java.net.URL(java.net.URL(segUrl), real).toString(), 131072)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun playAt(i: Int, resumeMs: Long = 0, force: Boolean = false, urlOverride: String? = null) {
@@ -233,6 +320,12 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         index = i.coerceIn(0, episodesState.size - 1)
         if (urlOverride == null) altIndex = 0
         error = null
+        LiveCheck.playbackActive = true
+        // 换台只闪频道名横幅，不弹控制条挡方向键
+        if (request.isLive) {
+            channelBanner = "${index + 1} · ${episodesState.getOrNull(index)?.first ?: ""}"
+            showControls = false
+        }
         val url = urlOverride ?: episodesState[index].second
         // 同一集/同一台且播放器还在：不重新解析、不重新 prepare，保留缓冲直接续播
         if (!force && url.isNotBlank() && url == PlayerHolder.url &&
@@ -245,6 +338,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
             player.playWhenReady = true
             playing = true
+            preloadAdjacent(index)
             return
         }
         retriedAlt = false
@@ -252,6 +346,8 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 Chrome/120.0 Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(if (request.isLive) 8000 else 15000)
+            .setReadTimeoutMs(if (request.isLive) 15000 else 30000)
             .setDefaultRequestProperties(
                 buildMap {
                     runCatching {
@@ -276,6 +372,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         if (resumeMs > 3000 && !request.isLive) player.seekTo(resumeMs)
         player.playWhenReady = true
         playing = true
+        preloadAdjacent(index)
     }
 
     /** 下一集（同线路）：先解析地址再播，电视剧/短剧自动连播走这里 */
@@ -294,7 +391,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                 playAt(next, force = true)
             } catch (e: Exception) {
                 error = "下一集解析失败：${e.message ?: "未知错误"}。返回换线路试试"
-                showControls = true
+                pokeControls()
             } finally { resolvingNext = false }
         }
     }
@@ -306,7 +403,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         val target = (base + deltaMs).coerceIn(0, dur)
         pendingSeekMs = target
         positionMs = target
-        showControls = true
+        pokeControls()
         seekJob?.cancel()
         seekJob = scope.launch {
             delay(400)
@@ -350,8 +447,9 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                 if (request.isLive && altIndex + 1 < alts.size) {
                     altIndex++
                     error = "当前线路播放失败，自动切换备用线路 ${altIndex + 1}/${alts.size}…"
-                    showControls = true
                     playAt(index, force = true, urlOverride = alts[altIndex])
+                    // playAt 会清 error，恢复切换提示，播成功后自动消失
+                    error = "当前线路播放失败，自动切换备用线路 ${altIndex + 1}/${alts.size}…"
                     return
                 }
                 // 无扩展名流常被误判：先换一种源类型重试一次，再提示换线路
@@ -371,10 +469,13 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     error = "播放重试中（换一种流类型）…"
                 } else {
                     error = "播放失败：${e.errorCodeName}。已重试，返回换线路/换站点，或检查片源是否失效。"
-                    showControls = true
+                    pokeControls()
                 }
             }
             override fun onPlaybackStateChanged(state: Int) {
+                // 播放成功立即隐藏「播放重试中/切换备用线路」提示与重试按钮
+                // （旧版只设 error 从不在成功时清，提示一直挂在画面中间）
+                if (state == Player.STATE_READY) error = null
                 if (state == Player.STATE_ENDED && !request.isLive &&
                     index < episodesState.size - 1 &&
                     store.autoNext && autoNextCancelledFor != index
@@ -382,11 +483,17 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     goNext()
                 }
             }
-            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing = isPlaying
+                if (isPlaying) error = null
+            }
+            override fun onRenderedFirstFrame() { error = null }
         }
         player.addListener(listener)
         playAt(index, resumeAtMs)
         onDispose {
+            LiveCheck.playbackActive = false
+            preloadJob?.cancel()
             request.onProgress(index, player.currentPosition.coerceAtLeast(0))
             player.removeListener(listener)
             if (PlayerHolder.player === player) {
@@ -407,15 +514,21 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
         }
     }
 
+    // 进度刷新只服务点播进度条；直播不更新进度状态，
+    // 免得每秒整屏重组拖着频道 chip 一起重画（TV 换台卡顿来源之一）
     LaunchedEffect(Unit) {
+        if (request.isLive) return@LaunchedEffect
         while (true) {
             delay(1000)
             if (scrubMs == null && pendingSeekMs == null)
                 positionMs = player.currentPosition.coerceAtLeast(0)
             durationMs = player.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
             bufferedMs = player.bufferedPosition.coerceAtLeast(0)
-            if (positionMs > 0 && !request.isLive) request.onProgress(index, positionMs)
+            if (positionMs > 0) request.onProgress(index, positionMs)
         }
+    }
+    LaunchedEffect(channelBanner) {
+        if (channelBanner != null) { delay(2500); channelBanner = null }
     }
 
     // 播放页全程不息屏（暂停也不释放，退出才释放）；切横竖屏重新应用
@@ -457,9 +570,9 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
     LaunchedEffect(showVolume) {
         if (showVolume) { delay(1200); showVolume = false }
     }
-    LaunchedEffect(showControls) {
+    LaunchedEffect(showControls, controlsTick) {
         if (showControls) {
-            delay(6000)
+            delay(if (isTv) 4000 else 6000)
             showControls = false
         }
     }
@@ -475,9 +588,23 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             .focusable()
             .onPreviewKeyEvent { ev ->
                 if (ev.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
-                // 控制条显示时方向键留给焦点移动选按钮；隐藏时上下换台/左右快进退
-                if (showControls && ev.key in listOf(
+                // 直播上下键永远直接换台，控制条显示时也不被挡（旧版控制条一出
+                // 上下键就变成移焦点，换台像失灵）；左右键在控制条显示时移焦点选按钮
+                if (request.isLive && ev.nativeKeyEvent.keyCode ==
+                    KeyEvent.KEYCODE_CHANNEL_UP) {
+                    if (index < episodesState.size - 1) playAt(index + 1)
+                    return@onPreviewKeyEvent true
+                }
+                if (request.isLive && ev.nativeKeyEvent.keyCode ==
+                    KeyEvent.KEYCODE_CHANNEL_DOWN) {
+                    if (index > 0) playAt(index - 1)
+                    return@onPreviewKeyEvent true
+                }
+                if (showControls && !request.isLive && ev.key in listOf(
                         Key.DirectionUp, Key.DirectionDown,
+                        Key.DirectionLeft, Key.DirectionRight
+                    )) return@onPreviewKeyEvent false
+                if (showControls && request.isLive && ev.key in listOf(
                         Key.DirectionLeft, Key.DirectionRight
                     )) return@onPreviewKeyEvent false
                 // 数字键选台（直播）：连按数字，停 1.2 秒或按确定跳到该频道
@@ -496,9 +623,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                         delay(1200)
                         val target = digitBuffer.toIntOrNull()?.minus(1)
                         digitBuffer = ""
-                        if (target != null && target in episodesState.indices) {
-                            playAt(target); showControls = true
-                        }
+                        if (target != null && target in episodesState.indices) playAt(target)
                     }
                     return@onPreviewKeyEvent true
                 }
@@ -508,19 +633,17 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                             digitJob?.cancel()
                             val target = digitBuffer.toIntOrNull()?.minus(1)
                             digitBuffer = ""
-                            if (target != null && target in episodesState.indices) {
-                                playAt(target); showControls = true
-                            }
+                            if (target != null && target in episodesState.indices) playAt(target)
                             true
-                        } else if (!showControls) { showControls = true; true } else false
+                        } else if (!showControls) { pokeControls(); true } else false
                     }
                     Key.DirectionUp -> {
-                        if (request.isLive && index > 0) { playAt(index - 1); showControls = true; true }
+                        if (request.isLive && index > 0) { playAt(index - 1); true }
                         else false
                     }
                     Key.DirectionDown -> {
                         if (request.isLive && index < episodesState.size - 1) {
-                            playAt(index + 1); showControls = true; true
+                            playAt(index + 1); true
                         } else false
                     }
                     Key.DirectionLeft -> { seekBy(-15000); true }
@@ -528,7 +651,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     Key.MediaPlayPause, Key.Spacebar -> {
                         if (player.isPlaying) player.pause() else player.play(); true
                     }
-                    Key.Menu -> { showControls = !showControls; true }
+                    Key.Menu -> { if (showControls) showControls = false else pokeControls(); true }
                     else -> false
                 }
             }
@@ -557,6 +680,14 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                 .padding(horizontal = 18.dp, vertical = 8.dp)) {
                 Text(digitBuffer, fontSize = 40.sp, fontWeight = FontWeight.Bold,
                     color = Color(0xFFF5B544))
+            }
+        }
+        channelBanner?.let { banner ->
+            Box(Modifier.align(Alignment.TopStart).padding(24.dp)
+                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 18.dp, vertical = 10.dp)) {
+                Text(banner, fontSize = if (isTv) 26.sp else 18.sp,
+                    fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
             }
         }
         if (!isTv) {
@@ -650,12 +781,18 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
             }
         }
         if (error != null) {
+            // 重试/切换中的临时提示只显示文字不带按钮，播成功立即消失；
+            // 真失败才显示重试/下一台/返回按钮
+            val transient = error!!.contains("重试中") || error!!.contains("自动切换") ||
+                error!!.contains("已自动切换软解") || error!!.contains("已切")
             Column(
-                Modifier.align(Alignment.Center).padding(24.dp),
+                Modifier.align(Alignment.Center).padding(24.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(error!!, color = Color.White, fontSize = 16.sp)
-                Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (!transient) Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     ControlChip("重试") { playAt(index, positionMs, force = true) }
                     if (index < episodesState.size - 1) ControlChip("下一集/台") {
                         if (request.isLive) playAt(index + 1) else goNext() }
@@ -696,7 +833,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                                     if (scrubMs == target) scrubMs = null
                                 }
                             }
-                            showControls = true
+                            pokeControls()
                         },
                         colors = SliderDefaults.colors(
                             thumbColor = Color(0xFFF5B544),
@@ -808,7 +945,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     }
                     if (!isTv) ControlChip(if (landscapeMode) "竖屏" else "横屏") {
                         landscapeMode = !landscapeMode
-                        showControls = true
+                        pokeControls()
                         (context as? Activity)?.requestedOrientation =
                             if (landscapeMode) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                             else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -838,7 +975,7 @@ fun PlayerScreen(request: PlayRequest, store: Store, isTv: Boolean, onBack: () -
                     }
                 }
                 if (isTv) {
-                    Text("遥控器：上下换台 · 左右快进退 · 确定/菜单键呼出控制条 · 返回键退出", color = Color(0xFF999999), fontSize = 12.sp)
+                    Text("遥控器：上下直接换台 · 中间确定键呼出控制条（几秒自动消失）· 返回键退出", color = Color(0xFF999999), fontSize = 12.sp)
                 }
             }
     }

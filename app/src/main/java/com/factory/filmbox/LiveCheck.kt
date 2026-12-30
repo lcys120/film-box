@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -43,6 +44,9 @@ class BootReceiver : BroadcastReceiver() {
  * 异常，整轮不删，防断网误删。
  */
 object LiveCheck {
+    /** 正在播放时自动清理/测速暂停让路，不抢带宽与 CPU 拖慢换台起播 */
+    @Volatile var playbackActive: Boolean = false
+
     private const val UA =
         "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 
@@ -161,20 +165,36 @@ object LiveCheck {
         return -1L
     }
 
-    /** 并发测一批频道，返回 频道名 -> 延迟ms（-1 不可用），带进度 */
+    /**
+     * 并发测一批频道，返回 频道名 -> 延迟ms（-1 不可用），带进度。
+     * 并发压低（旧版 16 路在盒子上抢带宽/CPU，换台起播被拖慢）；
+     * 进度节流（旧版每测完一个频道就刷一次 UI，整屏重组）；
+     * yieldToPlayback 时播放期间暂停让路。
+     */
     suspend fun testChannels(
         channels: List<Channel>,
+        concurrency: Int = 6,
+        yieldToPlayback: Boolean = false,
         onProgress: (Int, Int) -> Unit = { _, _ -> }
     ): Map<String, Long> {
         if (channels.isEmpty()) return emptyMap()
         val done = AtomicInteger(0)
-        val semaphore = Semaphore(16)
+        val semaphore = Semaphore(concurrency.coerceIn(1, 8))
+        val lastReport = java.util.concurrent.atomic.AtomicLong(0L)
         val pairs = coroutineScope {
             channels.map { ch ->
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
+                        if (yieldToPlayback) {
+                            while (playbackActive) delay(600)
+                        }
                         val ms = probeChannel(ch)
-                        onProgress(done.incrementAndGet(), channels.size)
+                        val d = done.incrementAndGet()
+                        val now = System.currentTimeMillis()
+                        val last = lastReport.get()
+                        if (d == channels.size || d % 10 == 0 ||
+                            (now - last >= 600 && lastReport.compareAndSet(last, now))
+                        ) onProgress(d, channels.size)
                         ch.name to ms
                     }
                 }
@@ -235,13 +255,15 @@ object LiveCheck {
                 results[src.entry.url] = emptyMap(); continue
             }
             onProgress("正在检测「${src.entry.name}」${src.channels.size} 个频道…")
-            var speeds = testChannels(src.channels) { d, t ->
+            var speeds = testChannels(src.channels, concurrency = 5,
+                yieldToPlayback = true) { d, t ->
                 onProgress("检测「${src.entry.name}」$d/$t 个频道…")
             }
             val failed = src.channels.filter { (speeds[it.name] ?: -1L) < 0 }
             if (failed.isNotEmpty()) {
                 onProgress("「${src.entry.name}」${failed.size} 个频道未通过，正在重试一次…")
-                val retry = testChannels(failed) { d, t ->
+                val retry = testChannels(failed, concurrency = 5,
+                    yieldToPlayback = true) { d, t ->
                     onProgress("重试「${src.entry.name}」$d/$t…")
                 }
                 speeds = speeds + retry
@@ -316,7 +338,7 @@ object LiveCheck {
         context: Context, store: Store, entries: List<LiveEntry>,
         onProgress: (String) -> Unit = {}
     ): List<Pair<LiveEntry, Long>> {
-        val semaphore = Semaphore(4)
+        val semaphore = Semaphore(2)
         val results = coroutineScope {
             entries.map { entry ->
                 async(Dispatchers.IO) {
@@ -329,7 +351,7 @@ object LiveCheck {
                             val channels = filterRemoved(store, entry,
                                 LiveParser.parse(raw, entry.name, entry.url))
                             if (channels.isEmpty()) throw IllegalStateException("无频道")
-                            val sample = channels.shuffled().take(8)
+                            val sample = channels.shuffled().take(5)
                             val speeds = sample.map { probeChannel(it) }.filter { it >= 0 }
                             if (speeds.isEmpty()) throw IllegalStateException("频道全不可用")
                             fetchMs + speeds.average().toLong()
