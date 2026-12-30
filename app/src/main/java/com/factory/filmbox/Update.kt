@@ -311,25 +311,79 @@ object AppUpdate {
                 ?.versionName?.removePrefix("v").orEmpty()
         }.getOrDefault("")
 
-    /** 调起系统安装；没开「安装未知应用」先引导去设置开 */
+    /**
+     * 调起系统安装；任何失败都返回原因字符串由界面显示，绝不抛异常闪退。
+     * 返回 null 表示已调起系统安装弹窗。
+     * v2.7 修 TV 推送点安装闪退：推送包目录未进 FileProvider 白名单时
+     * getUriForFile 抛 IllegalArgumentException 且无人接住。
+     */
     fun install(context: Context, file: File): String? {
+        // 1) 包文件本身先验：不存在/空文件/读不到包信息就说明原因，不调安装
+        if (!file.exists() || file.length() <= 0L)
+            return "安装包文件不在了或已损坏（${file.name}），请重新推送/下载后再点安装。"
+        val archive = runCatching {
+            context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+        }.getOrNull()
+            ?: return "这个文件读不出安装包信息，可能没传完整，请重新推送/下载后再点安装。"
+        if (archive.packageName != context.packageName)
+            return "这不是影视盒子的安装包（${archive.packageName}），已取消安装。"
+
+        // 2) 未知来源权限：没开先引导；TV 上该设置页可能不存在，逐级兜底不闪退
         if (Build.VERSION.SDK_INT >= 26 &&
-            !context.packageManager.canRequestPackageInstalls()
+            runCatching { !context.packageManager.canRequestPackageInstalls() }
+                .getOrDefault(false)
         ) {
-            runCatching {
-                context.startActivity(
-                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + context.packageName))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            val opened = listOf(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + context.packageName)),
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + context.packageName)),
+                Intent(Settings.ACTION_SETTINGS)
+            ).any { intent ->
+                runCatching {
+                    context.startActivity(
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }.isSuccess
             }
-            return "请先允许影视盒子「安装未知应用」，开好后回来再点一次下载安装。"
+            return if (opened)
+                "请先允许影视盒子「安装未知应用」，开好后回来再点一次安装（安装包还在，不用重新推送）。"
+            else
+                "电视没允许「安装未知应用」，且打不开对应设置页。请在电视设置里找到影视盒子，允许安装未知应用后再点安装。"
         }
-        val uri = FileProvider.getUriForFile(
-            context, context.packageName + ".fileprovider", file)
-        context.startActivity(
-            Intent(Intent.ACTION_VIEW)
-                .setDataAndType(uri, "application/vnd.android.package-archive")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
-        return null
+
+        // 3) FileProvider 授权 + 调系统安装器；失败换备用 Intent，再失败报原因
+        val uri = runCatching {
+            FileProvider.getUriForFile(
+                context, context.packageName + ".fileprovider", file)
+        }.getOrElse {
+            return "安装包路径授权失败：${it.message ?: it.javaClass.simpleName}。请重新推送后再点安装。"
+        }
+        val mime = "application/vnd.android.package-archive"
+        val attempts = listOf(
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime),
+            @Suppress("DEPRECATION")
+            Intent(Intent.ACTION_INSTALL_PACKAGE).setDataAndType(uri, mime)
+        )
+        var lastError: String? = null
+        for (intent in attempts) {
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_ACTIVITY_NEW_TASK)
+            intent.clipData = android.content.ClipData.newRawUri("", uri)
+            // 显式给系统安装器读权限，部分 TV 固件不认 FLAG_GRANT
+            runCatching {
+                context.packageManager.queryIntentActivities(intent, 0)
+                    .forEach { ri ->
+                        context.grantUriPermission(ri.activityInfo.packageName, uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+            }
+            val r = runCatching { context.startActivity(intent) }
+            if (r.isSuccess) return null
+            lastError = r.exceptionOrNull()?.let {
+                it.message ?: it.javaClass.simpleName
+            }
+        }
+        return "调不起系统安装器：${lastError ?: "未知原因"}。" +
+            "请确认电视允许安装未知应用，或用 U 盘/文件管理器手动打开安装包安装。"
     }
 }

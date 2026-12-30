@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="update" path="update/" />
+    <!-- 手机推送到 TV 的安装包存 cache/pushed-update/，必须在白名单内，
+         否则 FileProvider.getUriForFile 抛异常、点安装闪退（v2.7 修） -->
+    <cache-path name="pushed_update" path="pushed-update/" />
 </paths>

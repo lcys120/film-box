@@ -315,7 +315,8 @@ fun UpdateDialog(info: UpdateInfo, autoDownload: Boolean = false, isTv: Boolean 
                 onClick = {
                     val file = downloaded
                     if (file != null) {
-                        val hint = AppUpdate.install(context, file)
+                        val hint = runCatching { AppUpdate.install(context, file) }
+                            .getOrElse { "安装失败：${it.message ?: it.javaClass.simpleName}，请重试" }
                         if (hint != null) msg = hint else onDismiss()
                     } else startDownload()
                 }
@@ -3873,7 +3874,8 @@ fun PushReceiveScreen(onPush: (String) -> String, onBack: () -> Unit) {
                             modifier = Modifier.heightIn(min = 52.dp)
                                 .focusRequester(installFocus),
                             onClick = {
-                                val hint = AppUpdate.install(context, pendingApk!!)
+                                val hint = runCatching { AppUpdate.install(context, pendingApk!!) }
+                                    .getOrElse { "安装失败：${it.message ?: it.javaClass.simpleName}，安装包还在，可再点一次" }
                                 status = hint
                                     ?: "已调起系统安装，请在系统弹窗里确认安装；装好后源和配置都在。"
                                 if (hint == null) pendingApk = null
