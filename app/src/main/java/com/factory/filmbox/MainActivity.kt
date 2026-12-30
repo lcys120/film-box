@@ -401,15 +401,20 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
             else Http.get(url, 8000)
         }
         return try {
-            withContext(Dispatchers.Default) { ConfigParser.parse(url, raw) } to emptyList()
+            val parsed = withContext(Dispatchers.Default) { ConfigParser.parse(url, raw) }
+            // 原文落盘：下次冷启动先秒显，后台拉新版只比哈希
+            withContext(Dispatchers.IO) { store.saveConfigCache(url, raw) }
+            parsed to emptyList()
         } catch (e: MultiWarehouseException) {
             null to e.warehouses
         }
     }
 
-    fun loadConfig(url: String, save: Boolean = true, pendingEntries: List<SourceEntry> = emptyList()) {
+    fun loadConfig(url: String, save: Boolean = true, pendingEntries: List<SourceEntry> = emptyList(),
+                   silent: Boolean = false) {
         if (url.isBlank()) return
-        loading = true; message = null
+        // silent=后台更新检测：已有缓存秒显时不转圈、不弹消息、不抢页面
+        if (!silent) { loading = true; message = null }
         scope.launch {
             try {
                 if (pendingEntries.isNotEmpty()) {
@@ -466,7 +471,10 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                         screen = Screen.Import
                         return@launch
                     }
-                    config = parsed; warehouses = emptyList()
+                    // 后台检测且源清单没变：保留现有配置对象，不触发重新融合
+                    val unchanged = silent && config?.url == url &&
+                        store.sourceListHash(config!!) == store.sourceListHash(parsed)
+                    if (!unchanged) { config = parsed; warehouses = emptyList() }
                     if (save) {
                         store.configUrls = (listOf(url) + store.configUrls).distinct()
                         store.activeConfigUrl = url
@@ -478,9 +486,13 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
                         }
                         store.sourceEntries = merged
                     }
-                    message = "配置可用，已导入：${parsed.sites.size} 个站点 · ${parsed.lives.size} 个直播源"
-                    screen = Screen.Home
+                    if (!silent) {
+                        message = "配置可用，已导入：${parsed.sites.size} 个站点 · ${parsed.lives.size} 个直播源"
+                        screen = Screen.Home
+                    }
                 } catch (e: Exception) {
+                    // 后台检测失败：缓存配置继续用，不切源、不打扰
+                    if (silent && config != null) return@launch
                     store.saveSourceHealth(url, -1L)
                     // 当前源不可用：自动找下一条可用源切换，失败不保存为当前
                     val candidates = store.sourceEntries.filter { it.url != url }
@@ -539,12 +551,29 @@ fun AppShell(isTv: Boolean, store: Store, dark: Boolean, bigText: Boolean, onThe
         }
     }
 
-    // 重开自动加载上次用的配置，不用每次重新导入；没选过就用源列表第一条（多仓优先）
+    // 重开秒显：先读落盘的配置原文直接进首页（融合结果也落盘，见 HomeScreen），
+    // 再后台静默拉新版配置比源清单哈希——没变什么都不做，变了后台重融合不阻塞。
+    // 没缓存（首次/缓存损坏）才走正常加载并显示进度。
     LaunchedEffect(Unit) {
+        // 种子先落本机再读缓存，避免私人版首次打开抢跑
+        withContext(Dispatchers.IO) {
+            LiveSeed.ensure(appContext, store)
+            ConfigSeed.ensure(appContext, store)
+            SourceSeed.ensure(appContext, store)
+        }
         val active = store.activeConfigUrl.ifBlank {
             store.configUrls.firstOrNull() ?: store.sourceEntries.firstOrNull()?.url ?: ""
         }
-        if (active.isNotBlank()) loadConfig(active, save = false)
+        if (active.isBlank()) return@LaunchedEffect
+        val cached = withContext(Dispatchers.IO) {
+            store.loadConfigCache(active)?.let { raw ->
+                runCatching { ConfigParser.parse(active, raw) }.getOrNull()
+            }
+        }
+        if (cached != null && cached.sites.isNotEmpty()) {
+            config = cached
+            loadConfig(active, save = false, silent = true)
+        } else loadConfig(active, save = false)
     }
 
     BackHandler(enabled = screen !is Screen.Play) {
@@ -1190,17 +1219,37 @@ fun HomeScreen(
         Fusion.rankSites(all, health)
     }
     var fusionCat by remember { mutableStateOf(cachedHome?.cat ?: "推荐") }
-    var fused by remember {
+    // 源清单哈希：变了才后台重融合，没变打开直接用落盘融合结果秒显
+    val srcHash = remember(config, hiddenKeys) {
+        config?.let { store.sourceListHash(it, hiddenKeys) } ?: ""
+    }
+    // 落盘融合缓存（含海报地址）：进程被杀/重开也秒显，不再每次「正在融合」
+    val diskFusion = remember(config?.url) {
+        config?.let { store.loadFusionCache(it.url, cachedHome?.cat ?: "推荐") }
+    }
+    var fused by remember(config?.url) {
         mutableStateOf<List<Pair<Site, Vod>>>(
-            if (cachedHome != null && config != null) {
-                val byKey = config.sites.associateBy { it.key }
-                cachedHome.vods.zip(cachedHome.siteKeys).mapNotNull { (vod, key) ->
+            if (config == null) emptyList()
+            else {
+                val byKey = sites.associateBy { it.key }
+                val mem = if (cachedHome != null)
+                    cachedHome.vods.zip(cachedHome.siteKeys).mapNotNull { (vod, key) ->
+                        byKey[key]?.let { it to vod }
+                    } else emptyList()
+                // 内存缓存可能没海报，落盘的有海报时优先落盘
+                val disk = diskFusion?.items?.mapNotNull { (key, vod) ->
                     byKey[key]?.let { it to vod }
+                } ?: emptyList()
+                when {
+                    disk.isNotEmpty() && mem.count { it.second.pic.isNotBlank() } <
+                        disk.count { it.second.pic.isNotBlank() } -> disk
+                    mem.isNotEmpty() -> mem
+                    else -> disk
                 }
-            } else emptyList()
+            }
         )
     }
-    var okSites by remember { mutableIntStateOf(0) }
+    var okSites by remember(config?.url) { mutableIntStateOf(diskFusion?.okSites ?: 0) }
     var homeLoading by remember { mutableStateOf(false) }
     var homeError by remember { mutableStateOf<String?>(null) }
     var filterType by remember { mutableStateOf(cachedHome?.filterType) }
@@ -1213,25 +1262,119 @@ fun HomeScreen(
             homeListState.firstVisibleItemIndex, homeListState.firstVisibleItemScrollOffset,
             System.currentTimeMillis(), fused.map { it.first.key })
     }
-    fun loadFusion(catName: String, silent: Boolean = false) {
+    var fusionJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // 海报补图回填：融合列表无图条目按站批量查详情补海报，补完回填并落盘，
+    // 融合缓存含海报地址，下次打开海报直接显示、不丢
+    fun backfillPosters(catName: String) {
         val cfg = config ?: return
-        fusionCat = catName
-        if (!silent) homeLoading = true
-        homeError = null
+        if (fused.none { it.second.pic.isBlank() && it.second.id.isNotBlank() }) return
         scope.launch {
+            val filled = runCatching { Fusion.enrichMissing(cfg, fused) }.getOrNull()
+                ?: return@launch
+            if (fusionCat != catName) return@launch
+            if (filled.count { it.second.pic.isNotBlank() } >
+                fused.count { it.second.pic.isNotBlank() }) {
+                fused = filled
+                saveHomeCache()
+                val hash = srcHash; val ok = okSites
+                withContext(Dispatchers.IO) {
+                    store.saveFusionCache(cfg.url, catName, hash, ok, filled)
+                }
+            }
+        }
+    }
+    fun loadFusion(catName: String, silentIn: Boolean = false, force: Boolean = false) {
+        val cfg = config ?: return
+        val replacing = force || catName != fusionCat
+        var replaceFinal = replacing
+        fusionCat = catName
+        var silent = silentIn
+        // 非强制时先查落盘缓存：有就秒显该分类（含海报），只在源清单变了
+        // 或缓存太旧时后台静默刷新；首次融合（无缓存）才显示进度
+        if (!force) {
+            val disk = store.loadFusionCache(cfg.url, catName)
+            if (disk != null) {
+                val byKey = sites.associateBy { it.key }
+                val items = disk.items.mapNotNull { (key, vod) -> byKey[key]?.let { it to vod } }
+                if (items.isNotEmpty()) {
+                    fused = items; okSites = disk.okSites; homeError = null
+                    saveHomeCache(); backfillPosters(catName)
+                    val stale = System.currentTimeMillis() - disk.at > 6 * 3600_000L
+                    if (disk.hash != srcHash) replaceFinal = true
+                    if (disk.hash == srcHash && !stale) return
+                    // 源清单变了/太旧：落到下面后台静默重融合，不阻塞不弹进度
+                    silent = true
+                }
+            }
+        }
+        if (!silent && fused.isEmpty()) homeLoading = true
+        if (!silent) homeError = null
+        fusionJob?.cancel()
+        fusionJob = scope.launch {
             try {
                 val keywordCat = Fusion.categories.firstOrNull { it.first == catName }?.second ?: ""
-                val (list, ok) = Fusion.aggregateHome(cfg, sites, keywordCat)
-                if (list.isNotEmpty() || !silent) fused = list
-                okSites = ok
-                if (list.isEmpty() && !silent)
-                    homeError = "融合源暂时没拉到内容（${sites.size} 站都超时/无内容），点刷新重试或去设置检测源。"
-                // 成功站记健康，下次优先
-                list.map { it.first.key }.distinct().forEach {
-                    store.saveSiteHealth(cfg.url, it, 1L)
+                // 增量融合：最快几站先出内容直接上屏，其余后台补，不等全站超时
+                var firstPartial = true
+                fun mergeInto(snapshot: List<Pair<Site, Vod>>): List<Pair<Site, Vod>> {
+                    if (firstPartial && replacing) return snapshot
+                    val byKey = snapshot.associateBy { Fusion.dedupeKey(it.second) }
+                    val kept = fused.map { pair ->
+                        val fresh = byKey[Fusion.dedupeKey(pair.second)]
+                        if (pair.second.pic.isBlank() && fresh != null &&
+                            fresh.second.pic.isNotBlank())
+                            pair.first to pair.second.copy(
+                                pic = fresh.second.pic,
+                                picReferer = pair.second.picReferer.ifBlank {
+                                    fresh.second.picReferer })
+                        else pair
+                    }
+                    val have = kept.map { Fusion.dedupeKey(it.second) }.toSet()
+                    return kept + snapshot.filter { Fusion.dedupeKey(it.second) !in have }
+                }
+                val (list, ok) = Fusion.aggregateHome(cfg, sites, keywordCat,
+                    onPartial = { snapshot, okSoFar ->
+                        withContext(Dispatchers.Main) {
+                            if (fusionCat == catName && snapshot.isNotEmpty()) {
+                                fused = mergeInto(snapshot)
+                                firstPartial = false
+                                okSites = okSoFar
+                                homeLoading = false; homeError = null
+                            }
+                        }
+                    },
+                    onSite = { site, ms, okSite ->
+                        // 真实耗时记健康：快的下次先跑，失败/超时的排最后跳过
+                        store.saveSiteHealth(cfg.url, site.key, if (okSite) ms else -1L)
+                    })
+                if (fusionCat != catName) return@launch
+                if (list.isNotEmpty()) {
+                    // 源清单变了/手动刷新：最终以新融合为准（海报从旧列表带过来不丢），
+                    // 增量过程先合并上屏不闪空
+                    fused = if (replaceFinal) {
+                        val oldPics = fused.associate {
+                            Fusion.dedupeKey(it.second) to it.second }
+                        list.map { pair ->
+                            val old = oldPics[Fusion.dedupeKey(pair.second)]
+                            if (pair.second.pic.isBlank() && old != null &&
+                                old.pic.isNotBlank())
+                                pair.first to pair.second.copy(pic = old.pic,
+                                    picReferer = pair.second.picReferer.ifBlank {
+                                        old.picReferer })
+                            else pair
+                        }
+                    } else mergeInto(list)
+                    okSites = ok; homeError = null
+                    val hash = srcHash; val toSave = fused
+                    withContext(Dispatchers.IO) {
+                        store.saveFusionCache(cfg.url, catName, hash, ok, toSave)
+                    }
+                    backfillPosters(catName)
+                } else if (!silent && fused.isEmpty()) {
+                    homeError = "最快的一批站暂时没拉到内容（共 ${sites.size} 站），点刷新重试或去设置检测源。"
                 }
             } catch (e: Exception) {
-                if (!silent || fused.isEmpty()) homeError = e.message ?: "加载失败"
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (!silent && fused.isEmpty()) homeError = e.message ?: "加载失败"
             } finally {
                 homeLoading = false; saveHomeCache()
             }
@@ -1239,14 +1382,16 @@ fun HomeScreen(
     }
     val homeContext = LocalContext.current
     LaunchedEffect(fused) {
-        PosterCache.preload(homeContext, fused.map { it.second.pic }, "")
+        fused.take(18).forEach { (site, vod) ->
+            PosterCache.preload(homeContext, listOf(vod.pic),
+                vod.picReferer.ifBlank { siteReferer(site) })
+        }
     }
-    LaunchedEffect(config?.url, hiddenKeys) {
+    LaunchedEffect(config?.url, hiddenKeys, srcHash) {
         if (config == null || sites.isEmpty()) return@LaunchedEffect
-        if (fused.isNotEmpty() && cachedHome != null) {
-            if (System.currentTimeMillis() - cachedHome.at > 5 * 60_000)
-                loadFusion(fusionCat, silent = true)
-        } else loadFusion(fusionCat)
+        // 有落盘/内存融合结果就秒显；loadFusion 内部比哈希，没变直接返回，
+        // 变了后台静默重融合。无缓存才首次融合显示进度。
+        loadFusion(fusionCat, silentIn = fused.isNotEmpty())
     }
     LazyColumn(
         state = homeListState,
@@ -1311,7 +1456,7 @@ fun HomeScreen(
                         else "${sites.size} 站聚合中",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
-                    Chip("刷新") { loadFusion(fusionCat) }
+                    Chip("刷新") { loadFusion(fusionCat, force = true) }
                     Chip("设置配") { onImport() }
                 }
             }
@@ -1400,7 +1545,7 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f))
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = { loadFusion(fusionCat) }) { Text("重试") }
+                            Button(onClick = { loadFusion(fusionCat, force = true) }) { Text("重试") }
                             Button(onClick = onImport) { Text("去设置检测源") }
                         }
                     }

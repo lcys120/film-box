@@ -1009,6 +1009,12 @@ data class LiveChannelCache(
     val sourceName: String, val group: String?, val channels: List<Channel>, val at: Long
 )
 
+/** 融合结果持久缓存：站点 key + 影片（含海报地址）+ 源清单哈希 + 时间 */
+data class FusionCache(
+    val hash: String, val at: Long, val okSites: Int,
+    val items: List<Pair<String, Vod>>
+)
+
 class Store(context: Context) {
     private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
@@ -1262,6 +1268,102 @@ class Store(context: Context) {
                 json.optString("name"), json.optString("group").ifBlank { null },
                 channels, json.optLong("at"))
         }.getOrNull()
+    }
+
+    // ---- 配置原文 + 融合结果持久缓存：冷启动秒显，不再每次打开重新融合 ----
+    private fun sha256(text: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun cacheFile(dir: String, key: String): File =
+        File(File(appContext.filesDir, dir).apply { mkdirs() }, sha256(key) + ".json")
+
+    private fun writeCacheFile(file: File, text: String) {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeText(text, Charsets.UTF_8)
+        if (!tmp.renameTo(file)) { tmp.copyTo(file, overwrite = true); tmp.delete() }
+    }
+
+    /** 源清单哈希：站点/解析/直播/蜘蛛任一变化都变，融合只在它变时重做 */
+    fun sourceListHash(config: BoxConfig, hiddenKeys: Set<String> = emptySet()): String {
+        val sb = StringBuilder()
+        config.sites.forEach { s ->
+            sb.append(s.key).append('|').append(s.type).append('|').append(s.api)
+                .append('|').append(s.ext).append('|').append(s.jar).append('\n')
+        }
+        config.parses.forEach { sb.append("parse|").append(it.first).append('|').append(it.second).append('\n') }
+        config.lives.forEach { sb.append("live|").append(it.name).append('|').append(it.url).append('\n') }
+        sb.append("spider|").append(config.spider).append('\n')
+        hiddenKeys.sorted().forEach { sb.append("hidden|").append(it).append('\n') }
+        return sha256(sb.toString())
+    }
+
+    /** 配置原文落盘：下次打开先用它秒显首页，后台再拉新版比哈希 */
+    fun saveConfigCache(url: String, raw: String) {
+        if (url.isBlank() || raw.isBlank()) return
+        runCatching { writeCacheFile(cacheFile("config-cache", url), raw) }
+    }
+
+    fun loadConfigCache(url: String): String? {
+        if (url.isBlank()) return null
+        val file = cacheFile("config-cache", url)
+        if (!file.exists()) return null
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+        // 损坏/截断的缓存直接删掉，走正常网络拉取重建
+        if (raw.isNullOrBlank() || runCatching { JSONObject(raw) }.isFailure) {
+            runCatching { file.delete() }; return null
+        }
+        return raw
+    }
+
+    fun saveFusionCache(configUrl: String, cat: String, hash: String,
+                        okSites: Int, items: List<Pair<Site, Vod>>) {
+        if (configUrl.isBlank() || items.isEmpty()) return
+        runCatching {
+            val json = JSONObject().apply {
+                put("hash", hash); put("at", System.currentTimeMillis())
+                put("ok", okSites)
+                put("items", JSONArray().apply {
+                    items.take(400).forEach { (site, v) -> put(JSONObject().apply {
+                        put("site", site.key); put("id", v.id); put("name", v.name)
+                        put("pic", v.pic); put("picRef", v.picReferer)
+                        put("remarks", v.remarks); put("year", v.year)
+                        put("area", v.area); put("type", v.typeName)
+                        put("score", v.score)
+                    }) }
+                })
+            }
+            writeCacheFile(cacheFile("fusion-cache", configUrl + "|" + cat), json.toString())
+        }
+    }
+
+    fun loadFusionCache(configUrl: String, cat: String): FusionCache? {
+        if (configUrl.isBlank()) return null
+        val file = cacheFile("fusion-cache", configUrl + "|" + cat)
+        if (!file.exists()) return null
+        val cache = runCatching {
+            val json = JSONObject(file.readText(Charsets.UTF_8))
+            val arr = json.optJSONArray("items") ?: return@runCatching null
+            val items = buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("name").trim()
+                    val site = o.optString("site").trim()
+                    if (name.isBlank() || site.isBlank()) continue
+                    add(site to Vod(
+                        id = o.optString("id"), name = name,
+                        pic = o.optString("pic"), picReferer = o.optString("picRef"),
+                        remarks = o.optString("remarks"), year = o.optString("year"),
+                        area = o.optString("area"), typeName = o.optString("type"),
+                        score = o.optString("score")))
+                }
+            }
+            if (items.isEmpty()) null else FusionCache(
+                json.optString("hash"), json.optLong("at"), json.optInt("ok"), items)
+        }.getOrNull()
+        if (cache == null) runCatching { file.delete() } // 损坏自动清，下次融合重建
+        return cache
     }
 
     /** 旧版只存了地址列表，迁移成带名字的直播源条目 */
