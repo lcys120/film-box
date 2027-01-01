@@ -144,6 +144,9 @@ fun LiveManageScreen(
         }
         store.liveEntries = entries.filterNot { it.url in urls }
         store.removeLiveHealth(urls)
+        // 手动删掉记墓碑：同版本不复活，种子升级补源也不会把已删的带回来；
+        // 用户手动重新导入同一地址时清除墓碑。
+        urls.forEach { store.addRemovedLiveSource(it); store.deleteLiveChannelCache(it) }
         if (store.activeLiveUrl in urls)
             store.activeLiveUrl = store.liveEntries.firstOrNull()?.url ?: ""
         selected = emptySet(); refresh()

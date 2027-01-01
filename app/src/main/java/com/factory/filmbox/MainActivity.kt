@@ -1125,6 +1125,9 @@ object ScreenCache {
     var live: LiveState? = null
     // 遥控器焦点记忆：返回页面恢复到上次焦点位置
     var liveFocusUrl: String = ""
+    // 直播页焦点区域记忆：切源条 / 频道区，返回直播页恢复到离开时那一处
+    var liveSourceFocusUrl: String = ""
+    var liveFocusArea: String = ""
     var homeFocusId: String = ""
     var navFocusLabel: String = ""
     data class SiteState(val cats: List<Category>, val vods: List<Vod>,
@@ -2513,6 +2516,7 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
     var sortBySpeed by remember { mutableStateOf(false) }
     var liveMsg by remember { mutableStateOf<String?>(null) }
     var liveBusy by remember { mutableStateOf(false) }
+    var switchingTo by remember { mutableStateOf<String?>(null) }
     val autoCleanedFor = remember { mutableSetOf<String>() }
     val liveGridState = rememberLazyGridState(
         cachedLive?.scrollIndex ?: 0, cachedLive?.scrollOffset ?: 0)
@@ -2549,7 +2553,11 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
         store.loadLiveChannelCache(entry.url)
 
     fun loadLive(entry: LiveEntry, silent: Boolean = false) {
-        // 先秒显该源上次缓存的频道/分组，再后台刷新；刷新无变化不替换列表
+        val prevUrl = activeUrl; val prevName = sourceName
+        val prevChannels = channels; val prevGroup = group
+        val isSwitch = !silent && prevUrl.isNotBlank() && prevUrl != entry.url
+        // 切源不白屏：旧频道先留着看，新源解析成功才整表换上；
+        // 该源有上次缓存时先秒显缓存频道，再后台刷新。
         if (channels.isEmpty() || activeUrl != entry.url) {
             val persisted = withContextCache(entry)
             if (persisted != null) {
@@ -2559,6 +2567,7 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
             }
         }
         if (!silent && channels.isEmpty()) loading = true
+        if (isSwitch) switchingTo = entry.name
         error = null; sourceName = entry.name; activeUrl = entry.url
         scope.launch {
             val start = System.currentTimeMillis()
@@ -2570,7 +2579,13 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                     })
                 if (parsed.isEmpty()) {
                     store.saveLiveHealth(entry.url, -1L)
-                    if (!silent) error = "「${entry.name}」没解析到频道，换一条直播源试试（右上管理里可切换/检测）"
+                    if (isSwitch && prevChannels.isNotEmpty()) {
+                        // 切换失败不丢当前源：恢复旧频道与当前源标记
+                        channels = prevChannels; group = prevGroup
+                        activeUrl = prevUrl; sourceName = prevName
+                        speeds = store.channelSpeeds(prevUrl)
+                    }
+                    if (!silent) error = "「${entry.name}」没解析到频道，已保留当前源，换一条试试"
                 } else {
                     // 后台刷新与当前列表完全一致时不替换，避免整屏重组/焦点跳动
                     val unchanged = parsed == channels
@@ -2587,6 +2602,10 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                     if (!entry.isLocal)
                         store.liveUrls = (listOf(entry.url) + store.liveUrls).distinct()
                     speeds = store.channelSpeeds(entry.url)
+                    if (isSwitch) {
+                        group = null; channelKeyword = ""
+                        runCatching { liveGridState.scrollToItem(0) }
+                    }
                     saveLiveCache(); loadEpg(entry.epg)
                     // 无效直播自动清理：后台检测不阻塞看直播，6 小时内不重复
                     if (store.liveAutoClean && entry.url !in autoCleanedFor &&
@@ -2623,9 +2642,14 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                 }
             } catch (e: Exception) {
                 store.saveLiveHealth(entry.url, -1L)
+                if (isSwitch && prevChannels.isNotEmpty()) {
+                    channels = prevChannels; group = prevGroup
+                    activeUrl = prevUrl; sourceName = prevName
+                    speeds = store.channelSpeeds(prevUrl)
+                }
                 if (!silent || channels.isEmpty())
-                    error = "直播源「${entry.name}」加载失败：${e.message ?: ""}。点右上「直播源管理」换一条可用源"
-            } finally { loading = false }
+                    error = "直播源「${entry.name}」加载失败：${e.message ?: ""}。已保留当前源，可再换一条"
+            } finally { loading = false; if (switchingTo == entry.name) switchingTo = null }
         }
     }
 
@@ -2665,7 +2689,8 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
         val focusReq = remember { FocusRequester() }
         // 焦点记忆：从播放返回恢复到上次停留/观看的频道
         LaunchedEffect(Unit) {
-            if (isTv && (ScreenCache.liveFocusUrl == ch.url ||
+            if (isTv && ScreenCache.liveFocusArea != "source" &&
+                (ScreenCache.liveFocusUrl == ch.url ||
                     (ScreenCache.liveFocusUrl.isBlank() && store.lastLive == ch.url)))
                 runCatching { focusReq.requestFocus() }
         }
@@ -2678,7 +2703,10 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                 .focusRequester(focusReq)
                 .onFocusChanged {
                     focused = it.isFocused
-                    if (it.isFocused) ScreenCache.liveFocusUrl = ch.url
+                    if (it.isFocused) {
+                        ScreenCache.liveFocusUrl = ch.url
+                        ScreenCache.liveFocusArea = "channel"
+                    }
                 }
                 .clickable {
                     store.lastLive = ch.url; ScreenCache.liveFocusUrl = ch.url
@@ -2782,16 +2810,92 @@ fun LiveScreen(isTv: Boolean, config: BoxConfig?, store: Store,
                 Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
             }
         }
-        // 紧凑选源：保存的源 + 配置自带源，一行横滑点选切换
+        // 切源条：保存的源 + 配置自带源。TV 遥控左右移动、OK 切换，
+        // 焦点白底深字放大粗边、当前源绿点+「当前」醒目标记，不回弹；
+        // 手机点选同一条。返回直播页恢复到离开时停的源。
         val configOnly = config?.lives.orEmpty()
             .filter { live -> liveEntries.none { it.url == live.url } }
             .map { LiveEntry(it.name, it.url, it.epg) }
         val allSources = liveEntries + configOnly
         if (allSources.isNotEmpty()) {
-            LazyRow(Modifier.padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("直播源", fontSize = if (isTv) 16.sp else 14.sp,
+                    fontWeight = FontWeight.Bold)
+                if (sourceName.isNotBlank())
+                    Text("当前：$sourceName", fontSize = 12.sp,
+                        color = Color(0xFF1E9E4A), fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false))
+                if (isTv) Text("遥控左右选源 · OK 切换", fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
+                switchingTo?.let {
+                    CircularProgressIndicator(Modifier.size(14.dp))
+                    Text("正在切换到「$it」…", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary)
+                }
+            }
+            val sourceRowState = rememberLazyListState()
+            LaunchedEffect(activeUrl, allSources.size) {
+                val idx = allSources.indexOfFirst { it.url == activeUrl }
+                if (idx > 0) runCatching { sourceRowState.scrollToItem(idx) }
+            }
+            LazyRow(state = sourceRowState,
+                modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (isTv) 10.dp else 6.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    horizontal = 4.dp, vertical = 4.dp)) {
                 items(allSources, key = { it.url }) { entry ->
-                    Chip(entry.name, selected = activeUrl == entry.url) { loadLive(entry) }
+                    val isCurrent = activeUrl == entry.url
+                    var srcFocused by remember(entry.url) { mutableStateOf(false) }
+                    val srcScale by animateFloatAsState(
+                        if (srcFocused) 1.12f else 1f, label = "srcFocus")
+                    val srcFocusReq = remember(entry.url) { FocusRequester() }
+                    LaunchedEffect(entry.url) {
+                        if (isTv && ScreenCache.liveFocusArea == "source" &&
+                            ScreenCache.liveSourceFocusUrl == entry.url)
+                            runCatching { srcFocusReq.requestFocus() }
+                    }
+                    Box(
+                        Modifier.scale(srcScale).clip(RoundedCornerShape(14.dp))
+                            .background(when {
+                                srcFocused -> Color.White
+                                isCurrent -> Color(0xFF1E9E4A)
+                                else -> MaterialTheme.colorScheme.surface
+                            })
+                            .border(when {
+                                srcFocused -> 4.dp
+                                isCurrent -> 3.dp
+                                else -> 1.dp
+                            }, when {
+                                srcFocused -> Color(0xFFF5B544)
+                                isCurrent -> Color(0xFF1E9E4A)
+                                else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
+                            }, RoundedCornerShape(14.dp))
+                            .focusRequester(srcFocusReq)
+                            .onFocusChanged {
+                                srcFocused = it.isFocused
+                                if (it.isFocused) {
+                                    ScreenCache.liveSourceFocusUrl = entry.url
+                                    ScreenCache.liveFocusArea = "source"
+                                }
+                            }
+                            .clickable { if (!isCurrent) loadLive(entry) }
+                            .padding(horizontal = if (isTv) 16.dp else 12.dp,
+                                vertical = if (isTv) 10.dp else 7.dp)
+                    ) {
+                        Text(
+                            (if (isCurrent) "● 当前 · " else "") + entry.name +
+                                if (entry.channels > 0) "（${entry.channels}）" else "",
+                            fontSize = if (isTv) 16.sp else 13.sp, maxLines = 1,
+                            fontWeight = if (srcFocused || isCurrent)
+                                FontWeight.Bold else FontWeight.Normal,
+                            color = when {
+                                srcFocused -> Color(0xFF1A1405)
+                                isCurrent -> Color.White
+                                else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
+                            })
+                    }
                 }
             }
         }

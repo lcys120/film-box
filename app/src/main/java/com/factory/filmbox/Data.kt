@@ -1210,6 +1210,11 @@ class Store(context: Context) {
         get() = prefs.getString("seeded_source_urls", "")!!.split("\n").filter { it.isNotBlank() }.toSet()
         set(v) = prefs.edit().putString("seeded_source_urls", v.joinToString("\n")).apply()
 
+    /** 上次配置种子带入的直播地址（配置种子升级时只清这类旧条目） */
+    var seededConfigLiveUrls: Set<String>
+        get() = prefs.getString("seeded_config_live_urls", "")!!.split("\n").filter { it.isNotBlank() }.toSet()
+        set(v) = prefs.edit().putString("seeded_config_live_urls", v.joinToString("\n")).apply()
+
     var sourceSeedVersion: Int
         get() = prefs.getInt("source_seed_version", 0)
         set(v) = prefs.edit().putInt("source_seed_version", v).apply()
@@ -1438,6 +1443,10 @@ class Store(context: Context) {
                 json.optString("name"), json.optString("group").ifBlank { null },
                 channels, json.optLong("at"))
         }.getOrNull()
+    }
+
+    fun deleteLiveChannelCache(sourceUrl: String) {
+        if (sourceUrl.isNotBlank()) runCatching { liveCacheFile(sourceUrl).delete() }
     }
 
     // ---- 配置原文 + 融合结果持久缓存：冷启动秒显，不再每次打开重新融合 ----
@@ -1929,7 +1938,16 @@ object LiveSeed {
                 e.url in newUrls || (e.url !in oldSeeded &&
                     !(oldSeeded.isEmpty() && health[e.url] == 1L))
             }
-            if (pruned.size != store.liveEntries.size) store.liveEntries = pruned
+            val retired = store.liveEntries.map { it.url }.toSet() - pruned.map { it.url }.toSet()
+            if (retired.isNotEmpty()) {
+                store.liveEntries = pruned
+                // 退役的旧种子记墓碑：配置自带同地址、后续补源都不能把它复活；
+                // 用户手动重新导入同一地址时会清除墓碑（见直播源管理导入）。
+                retired.forEach { store.addRemovedLiveSource(it); store.deleteLiveChannelCache(it) }
+                store.removeLiveHealth(retired)
+                if (store.activeLiveUrl in retired)
+                    store.activeLiveUrl = pruned.firstOrNull()?.url ?: ""
+            }
             store.seededLiveUrls = newUrls
             // 只补缺失的源；被自动清理删掉的整源不复活
             val removed = store.removedLiveSources()
@@ -1986,7 +2004,25 @@ object ConfigSeed {
                 store.activeConfigUrl = LOCAL_URL
                 store.configUrls = (listOf(LOCAL_URL) + store.configUrls).distinct()
             }
-            // 配置里的直播源同步进直播源列表，只补缺失、不覆盖已保存
+            // 配置里的直播源同步进直播源列表：先清上版配置种子带入、这版已
+            // 剔除的旧条目（用户自加的、直播种子仍在用的不动），再只补缺失。
+            val newLiveUrls = parsed.lives.map { it.url }.toSet()
+            val oldConfigSeeded = store.seededConfigLiveUrls
+            if (oldConfigSeeded.isNotEmpty()) {
+                val retired = store.liveEntries.map { it.url }
+                    .filter { it in oldConfigSeeded && it !in newLiveUrls &&
+                        it !in store.seededLiveUrls }.toSet()
+                if (retired.isNotEmpty()) {
+                    store.liveEntries = store.liveEntries.filterNot { it.url in retired }
+                    retired.forEach {
+                        store.addRemovedLiveSource(it); store.deleteLiveChannelCache(it)
+                    }
+                    store.removeLiveHealth(retired)
+                    if (store.activeLiveUrl in retired)
+                        store.activeLiveUrl = store.liveEntries.firstOrNull()?.url ?: ""
+                }
+            }
+            store.seededConfigLiveUrls = newLiveUrls
             val removed = store.removedLiveSources()
             val missing = parsed.lives
                 .filter { it.url !in removed &&
