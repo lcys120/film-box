@@ -780,6 +780,7 @@ val tabs = listOf("首页" to Screen.Home, "直播" to Screen.Live, "我的" to 
                         onVod = { site, vod -> screen = Screen.Detail(site, vod) },
                         onBack = { screen = Screen.Home })
                     is Screen.Detail -> DetailScreen(isTv, s.site, s.vod, store, config?.spider.orEmpty(), config?.parses.orEmpty(),
+                        allSites = config?.sites.orEmpty(),
                         onPlay = { req -> screen = Screen.Play(req) },
                         onBack = { screen = Screen.Home })
                     is Screen.Play -> Unit
@@ -914,9 +915,22 @@ object PosterCache {
     @Volatile private var cacheDir: File? = null
     /** 每张海报最近一次失败原因，长按海报可看，不再一片空白不知道为什么 */
     val lastError = ConcurrentHashMap<String, String>()
+    /** 每张图重试轮次：长按重试从下一组 UA/Referer 策略开始，不原地重复 */
+    private val retryRound = ConcurrentHashMap<String, Int>()
 
     fun init(context: Context) {
-        if (cacheDir == null) cacheDir = File(context.cacheDir, "posters").apply { mkdirs() }
+        if (cacheDir == null) {
+            // 持久目录（filesDir）：系统清缓存/重启不丢已下好的海报；
+            // 旧 cacheDir 里的图顺手迁过来，不重复下载
+            val dir = File(context.filesDir, "posters").apply { mkdirs() }
+            runCatching {
+                File(context.cacheDir, "posters").listFiles()?.forEach { f ->
+                    val dest = File(dir, f.name)
+                    if (!dest.exists()) f.copyTo(dest)
+                }
+            }
+            cacheDir = dir
+        }
     }
     fun peek(url: String): android.graphics.Bitmap? = mem.get(CmsApi.normalizeUrl(url))
 
@@ -946,16 +960,23 @@ object PosterCache {
             s(4, 4) == "ftyp"                                                  // avif/heic
     }
     /** 单次请求：跟随最多 5 次重定向，返回的不是图片也算失败、让上层换策略 */
-    private fun fetchOnce(startUrl: String, referer: String?): Pair<ByteArray?, String> {
+    private val userAgents = listOf(
+        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+    private fun fetchOnce(startUrl: String, referer: String?,
+                          ua: String = userAgents[0]): Pair<ByteArray?, String> {
         var current = startUrl
         repeat(6) {
             try {
                 val conn = URL(current).openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 6000; conn.readTimeout = 8000
+                conn.connectTimeout = 5000; conn.readTimeout = 7000
                 conn.instanceFollowRedirects = false
-                conn.setRequestProperty("User-Agent",
-                    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-                        "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+                conn.setRequestProperty("User-Agent", ua)
                 conn.setRequestProperty("Accept",
                     "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
                 conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
@@ -986,21 +1007,30 @@ object PosterCache {
         return null to "重定向太多"
     }
 
-    /** 多策略依次试，成功率优先：站点 Referer 最先（图床防盗链认站点域名） */
-    private fun fetch(url: String, siteReferer: String): Pair<ByteArray?, String> {
+    /** 多策略依次试：Referer（站点/图床/无）× UA（手机/电视/桌面）×
+     *  http/https 轮换；重试轮次决定起始策略，长按重试换一组打法。
+     *  每种都验魔数，防盗链 200 拦截页不算成功。 */
+    private fun fetch(url: String, siteReferer: String,
+                      round: Int = 0): Pair<ByteArray?, String> {
         val hostReferer = CmsApi.originOf(url).let { if (it.isBlank()) null else "$it/" }
         val swapped = if (url.startsWith("https://")) "http://" + url.removePrefix("https://")
             else "https://" + url.removePrefix("http://")
-        val strategies = listOf(
-            url to siteReferer.takeIf { it.isNotBlank() },
-            url to hostReferer,
-            url to null,
-            swapped to siteReferer.takeIf { it.isNotBlank() },
-            swapped to null
+        val siteRef = siteReferer.takeIf { it.isNotBlank() }
+        val combos = listOf(
+            Triple(url, siteRef, userAgents[0]),
+            Triple(url, hostReferer, userAgents[0]),
+            Triple(url, null, userAgents[1]),
+            Triple(url, siteRef, userAgents[2]),
+            Triple(swapped, siteRef, userAgents[0]),
+            Triple(url, hostReferer, userAgents[2]),
+            Triple(swapped, null, userAgents[1]),
+            Triple(url, null, userAgents[2])
         ).distinct()
+        val start = if (combos.isEmpty()) 0 else round % combos.size
+        val strategies = combos.drop(start) + combos.take(start)
         var reason = ""
-        for ((u, ref) in strategies) {
-            val (bytes, err) = fetchOnce(u, ref)
+        for ((u, ref, ua) in strategies) {
+            val (bytes, err) = fetchOnce(u, ref, ua)
             if (bytes != null) return bytes to ""
             reason = err
         }
@@ -1011,9 +1041,12 @@ object PosterCache {
                      referer: String = ""): android.graphics.Bitmap? {
         init(context)
         val (clean, embeddedRef) = CmsApi.splitPicReferer(rawUrl)
-        val url = CmsApi.normalizeUrl(clean)
+        // 相对路径（/upload/...）按站点根拼接：referer 就是站点源地址
+        val base = referer.ifBlank { embeddedRef }
+        val url = CmsApi.normalizeUrl(clean, base)
         if (!url.startsWith("http")) {
-            lastError[rawUrl] = if (url.isBlank()) "站点没给海报地址" else "海报地址不完整：$url"
+            val msg = if (url.isBlank()) "站点没给海报地址" else "海报地址不完整：$url"
+            lastError[rawUrl] = msg; lastError[url] = msg
             return null
         }
         if (!force) mem.get(url)?.let { return it }
@@ -1026,19 +1059,31 @@ object PosterCache {
                     if (!force) mem.get(url)?.let { return@withPermit it }
                     val file = diskFile(url)
                     if (!force && file != null && file.exists() && file.length() > 0) {
-                        val cached = runCatching { decodeSampled(file.readBytes()) }.getOrNull()
+                        val raw = runCatching { file.readBytes() }.getOrNull()
+                        // 魔数校验清毒缓存：旧版存的拦截页/半截文件删掉重下
+                        val cached = raw?.takeIf { isImageBytes(it) }
+                            ?.let { decodeSampled(it) }
                         if (cached != null) { mem.put(url, cached); return@withPermit cached }
-                        runCatching { file.delete() } // 毒缓存（旧版存的拦截页）删掉重下
+                        runCatching { file.delete() }
                     }
                     if (force) runCatching { file?.delete() }
-                    val (bytes, err) = fetch(url, siteRef)
+                    val round = if (force)
+                        retryRound.merge(url, 1) { a, b -> a + b } ?: 1 else 0
+                    val (bytes, err) = fetch(url, siteRef, round)
                     val decoded = bytes?.let { decodeSampled(it) }
-                    if (decoded == null) lastError[url] =
-                        if (bytes != null) "下载到了但解码失败（格式不支持）" else err
-                    else lastError.remove(url)
+                    if (decoded == null) {
+                        val msg = if (bytes != null) "下载到了但解码失败（格式不支持）" else err
+                        lastError[url] = msg; lastError[rawUrl] = msg
+                    } else { lastError.remove(url); lastError.remove(rawUrl) }
                     if (decoded != null && bytes != null) {
                         mem.put(url, decoded)
-                        runCatching { file?.writeBytes(bytes) }
+                        // 成功写持久目录：先写临时文件再改名，断电不留半截毒缓存
+                        runCatching {
+                            if (file != null) {
+                                val tmp = File(file.parentFile, file.name + ".tmp")
+                                tmp.writeBytes(bytes); tmp.renameTo(file)
+                            }
+                        }
                         runCatching {
                             val files = cacheDir?.listFiles()?.sortedBy { it.lastModified() }
                                 ?: emptyList()
@@ -2059,7 +2104,7 @@ fun SearchScreen(
 /** 解析地址与详情缓存：返回详情再进同一集不重新解析（30 分钟内） */
 object PlayCache {
     private val resolved = mutableMapOf<String, Triple<String, Map<String, String>, Long>>()
-    private val details = mutableMapOf<String, Vod>()
+    private val details = mutableMapOf<String, Pair<Vod, Long>>()
     fun getResolved(key: String): Pair<String, Map<String, String>>? {
         val v = resolved[key] ?: return null
         if (System.currentTimeMillis() - v.third > 30 * 60_000) { resolved.remove(key); return null }
@@ -2068,54 +2113,99 @@ object PlayCache {
     fun putResolved(key: String, url: String, headers: Map<String, String>) {
         resolved[key] = Triple(url, headers, System.currentTimeMillis())
     }
-    fun getDetail(key: String): Vod? = details[key]
-    fun putDetail(key: String, vod: Vod) { details[key] = vod }
+    fun getDetail(key: String): Vod? {
+        val v = details[key] ?: return null
+        // 无线路的详情不缓存、过期作废：否则一次失败永久卡死无集可选
+        if (v.first.episodeLines().isEmpty() ||
+            System.currentTimeMillis() - v.second > 30 * 60_000) {
+            details.remove(key); return null
+        }
+        return v.first
+    }
+    fun putDetail(key: String, vod: Vod) {
+        if (vod.episodeLines().isNotEmpty())
+            details[key] = vod to System.currentTimeMillis()
+    }
+    fun clearDetail(key: String) { details.remove(key) }
 }
 
 @Composable
 fun DetailScreen(
     isTv: Boolean, site: Site, initial: Vod, store: Store, spider: String,
     parses: List<Pair<String, String>> = emptyList(),
+    allSites: List<Site> = emptyList(),
     onPlay: (PlayRequest) -> Unit, onBack: () -> Unit
 ) {
     var vod by remember { mutableStateOf(initial) }
+    var curSite by remember { mutableStateOf(site) }
     var loading by remember { mutableStateOf(initial.playUrl.isBlank()) }
     var error by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var reloadTick by remember { mutableIntStateOf(0) }
     var lineIndex by remember { mutableIntStateOf(ScreenCache.detailLine[site.key + "|" + initial.id] ?: 0) }
     var favorite by remember { mutableStateOf(store.isFavorite(site.key, initial.id)) }
     val context = LocalContext.current
 
-    LaunchedEffect(initial.id) {
-        val cachedDetail = PlayCache.getDetail(site.key + "|" + initial.id)
-        if (cachedDetail != null) { vod = cachedDetail; loading = false }
-        else if (initial.playUrl.isBlank()) {
-            loading = true
-            try {
-                vod = withContext(Dispatchers.IO) { CmsApi.detail(site, initial.id, spider) }
-                PlayCache.putDetail(site.key + "|" + initial.id, vod)
-            } catch (e: Exception) {
-                error = e.message ?: "详情加载失败"
-            } finally { loading = false }
+    // 详情加载：本站失败/无线路 -> 自动换站搜同名兜底；全失败显原因
+    // 给重试按钮，海报/简介照常显示，不白屏、不卡死在转圈。
+    LaunchedEffect(initial.id, reloadTick) {
+        if (reloadTick == 0) {
+            val cachedDetail = PlayCache.getDetail(site.key + "|" + initial.id)
+            if (cachedDetail != null) { vod = cachedDetail; loading = false; return@LaunchedEffect }
+            if (initial.playUrl.isNotBlank() && initial.episodeLines().isNotEmpty()) {
+                loading = false; return@LaunchedEffect
+            }
         }
+        loading = true; error = null
+        var reason = ""
+        val got = withContext(Dispatchers.IO) {
+            runCatching { CmsApi.detail(site, initial.id, spider) }
+                .onFailure { reason = it.message ?: "详情加载失败" }
+                .getOrNull()
+        }
+        if (got != null && got.episodeLines().isNotEmpty()) {
+            vod = got.copy(pic = got.pic.ifBlank { initial.pic },
+                name = got.name.ifBlank { initial.name })
+            curSite = site
+            PlayCache.putDetail(site.key + "|" + initial.id, vod)
+            loading = false; return@LaunchedEffect
+        }
+        if (got != null) reason = "本站没返回播放线路"
+        notice = "本站详情没拿到，正在换站找同名片…"
+        val alt = withContext(Dispatchers.IO) {
+            CmsApi.detailFromOtherSites(allSites, site.key, initial.name, spider)
+        }
+        notice = null
+        if (alt != null) {
+            curSite = alt.first
+            vod = alt.second.copy(pic = alt.second.pic.ifBlank { initial.pic })
+            lineIndex = 0
+            notice = "本站没线路，已自动换到「${alt.first.name}」的同名片"
+            PlayCache.putDetail(site.key + "|" + initial.id, vod)
+        } else {
+            if (got != null) vod = got.copy(pic = got.pic.ifBlank { initial.pic })
+            error = "详情加载失败：$reason。已自动换站找同名片也没找到，" +
+                "点「换线路重试」再试，或返回换个站点。"
+        }
+        loading = false
     }
-
     val lines = vod.episodeLines()
     val scope = rememberCoroutineScope()
     var resolving by remember { mutableStateOf(false) }
     fun playEpisode(eps: List<Pair<String, String>>, idx: Int, startMs: Long, flag: String) {
         val ep = eps.getOrNull(idx) ?: return
-        val cacheKey = site.key + "|" + flag + "|" + ep.second
+        val cacheKey = curSite.key + "|" + flag + "|" + ep.second
         // 自动连播下一集：同线路解析（带缓存），电视剧/短剧都走这里
         val resolver: suspend (Int) -> Pair<String, Map<String, String>> = { nextIdx ->
             val nextEp = eps[nextIdx]
-            val key = site.key + "|" + flag + "|" + nextEp.second
+            val key = curSite.key + "|" + flag + "|" + nextEp.second
             PlayCache.getResolved(key) ?: withContext(Dispatchers.IO) {
-                CmsApi.playUrl(site, spider, flag, nextEp.second, parses)
+                CmsApi.playUrl(curSite, spider, flag, nextEp.second, parses)
             }.also { PlayCache.putResolved(key, it.first, it.second) }
         }
         PlayCache.getResolved(cacheKey)?.let { (url, headers) ->
             val resolved = eps.mapIndexed { i, e -> if (i == idx) e.first to url else e }
-            onPlay(playRequest(site, vod, resolved, idx, startMs, store)
+            onPlay(playRequest(curSite, vod, resolved, idx, startMs, store)
                 .copy(headers = headers, resolveEpisode = resolver))
             return
         }
@@ -2129,7 +2219,7 @@ fun DetailScreen(
                         async(Dispatchers.IO) {
                             if (alt == null) null else runCatching {
                                 val r = withTimeoutOrNull(15000) {
-                                    CmsApi.playUrl(site, spider, line.first, alt.second, parses)
+                                    CmsApi.playUrl(curSite, spider, line.first, alt.second, parses)
                                 } ?: throw IllegalStateException("timeout")
                                 Triple(li, alt, r)
                             }.getOrNull()
@@ -2148,22 +2238,22 @@ fun DetailScreen(
                 } else null
                 if (raced != null) {
                     val (li, alt, r) = raced
-                    PlayCache.putResolved(site.key + "|" + lines[li].first + "|" + alt.second, r.first, r.second)
+                    PlayCache.putResolved(curSite.key + "|" + lines[li].first + "|" + alt.second, r.first, r.second)
                     val lineEps = lines[li].second
                     val resolved = lineEps.map { e2 -> if (e2 == alt) e2.first to r.first else e2 }
                     lineIndex = li
-                    onPlay(playRequest(site, vod, resolved,
+                    onPlay(playRequest(curSite, vod, resolved,
                         resolved.indexOfFirst { it.second == r.first }.coerceAtLeast(0),
                         startMs, store).copy(headers = r.second, resolveEpisode = resolver))
                     resolving = false
                     return@launch
                 }
                 val (url, headers) = withContext(Dispatchers.IO) {
-                    CmsApi.playUrl(site, spider, flag, ep.second, parses)
+                    CmsApi.playUrl(curSite, spider, flag, ep.second, parses)
                 }
                 PlayCache.putResolved(cacheKey, url, headers)
                 val resolved = eps.mapIndexed { i, e -> if (i == idx) e.first to url else e }
-                onPlay(playRequest(site, vod, resolved, idx, startMs, store)
+                onPlay(playRequest(curSite, vod, resolved, idx, startMs, store)
                     .copy(headers = headers, resolveEpisode = resolver))
             } catch (e: Exception) {
                 // 本线路解析失败：自动试其他线路的同一集
@@ -2174,21 +2264,52 @@ fun DetailScreen(
                         ?: continue
                     val r = runCatching {
                         withContext(Dispatchers.IO) {
-                            CmsApi.playUrl(site, spider, line.first, alt.second, parses)
+                            CmsApi.playUrl(curSite, spider, line.first, alt.second, parses)
                         }
                     }.getOrNull() ?: continue
-                    PlayCache.putResolved(site.key + "|" + line.first + "|" + alt.second, r.first, r.second)
+                    PlayCache.putResolved(curSite.key + "|" + line.first + "|" + alt.second, r.first, r.second)
                     val resolved = line.second.mapIndexed { i, e2 ->
                         if (e2 == alt) e2.first to r.first else e2
                     }
                     lineIndex = li
-                    onPlay(playRequest(site, vod, resolved,
+                    onPlay(playRequest(curSite, vod, resolved,
                         resolved.indexOfFirst { it.second == r.first }.coerceAtLeast(0),
                         startMs, store).copy(headers = r.second))
                     played = true; break
                 }
+                if (!played) {
+                    // 本站全线路失败：换站搜同名片自动续播同一集
+                    val alt = withContext(Dispatchers.IO) {
+                        CmsApi.detailFromOtherSites(allSites, curSite.key, vod.name, spider)
+                    }
+                    if (alt != null) {
+                        val altLines = alt.second.episodeLines()
+                        val altEps = altLines.firstOrNull()?.second.orEmpty()
+                        val altEp = altEps.getOrNull(idx) ?: altEps.firstOrNull()
+                        if (altEp != null) {
+                            val r = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    CmsApi.playUrl(alt.first, spider,
+                                        altLines.first().first, altEp.second, parses)
+                                }
+                            }.getOrNull()
+                            if (r != null) {
+                                curSite = alt.first; vod = alt.second; lineIndex = 0
+                                notice = "本站播放失败，已自动换到「${alt.first.name}」"
+                                val resolved = altEps.map { e2 ->
+                                    if (e2 == altEp) e2.first to r.first else e2
+                                }
+                                onPlay(playRequest(alt.first, alt.second, resolved,
+                                    resolved.indexOfFirst { it.second == r.first }
+                                        .coerceAtLeast(0),
+                                    startMs, store).copy(headers = r.second))
+                                played = true
+                            }
+                        }
+                    }
+                }
                 if (!played) error = "播放失败：${e.message ?: "未知错误"}。" +
-                    "已自动试过其他线路，换个站点或换条源试试"
+                    "已自动试过其他线路和换站同名片，点「换线路重试」再试"
             } finally { resolving = false }
         }
     }
@@ -2200,7 +2321,7 @@ fun DetailScreen(
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onBack) { Text("← 返回") }
-                Text(site.name, fontSize = 13.sp,
+                Text(curSite.name, fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
             }
         }
@@ -2208,7 +2329,7 @@ fun DetailScreen(
             Row {
                 Poster(vod.pic, Modifier.width(if (isTv) 200.dp else 130.dp).aspectRatio(0.72f)
                     .clip(RoundedCornerShape(10.dp)), vod.name,
-                    vod.picReferer.ifBlank { siteReferer(site) })
+                    vod.picReferer.ifBlank { siteReferer(curSite) })
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
                     Text(vod.name, fontSize = if (isTv) 30.sp else 22.sp, fontWeight = FontWeight.Bold)
@@ -2223,7 +2344,7 @@ fun DetailScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Chip(if (favorite) "★ 已收藏" else "☆ 收藏", selected = favorite) {
                             favorite = store.toggleFavorite(
-                                HistoryItem(site.key, site.name, vod.id, vod.name, vod.pic,
+                                HistoryItem(curSite.key, curSite.name, vod.id, vod.name, vod.pic,
                                     "", "", 0, System.currentTimeMillis())
                             )
                             Toast.makeText(context, if (favorite) "已收藏" else "已取消收藏",
@@ -2248,10 +2369,50 @@ fun DetailScreen(
             }
         }
         if (resolving) item { Text("正在解析播放地址…", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) }
+        if (notice != null) item {
+            Text("$notice", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
+        }
+        if (error != null) item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("$error", color = MaterialTheme.colorScheme.error, fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Chip("换线路重试") {
+                        error = null
+                        if (lines.isNotEmpty()) {
+                            val next = (lineIndex + 1) % lines.size
+                            lineIndex = next
+                            playEpisode(lines[next].second, 0, 0, lines[next].first)
+                        } else {
+                            PlayCache.clearDetail(site.key + "|" + initial.id)
+                            reloadTick++
+                        }
+                    }
+                    Chip("重新加载详情") {
+                        error = null
+                        PlayCache.clearDetail(site.key + "|" + initial.id)
+                        reloadTick++
+                    }
+                }
+            }
+        }
         when {
-            loading -> item { CircularProgressIndicator() }
-            error != null -> item { Text("$error", color = MaterialTheme.colorScheme.error) }
-            lines.isEmpty() -> item { Text("这个站点没有返回可播放地址，换个站点或换条源试试。") }
+            loading && lines.isEmpty() -> item {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator()
+                    Text("正在加载详情…", fontSize = 13.sp)
+                }
+            }
+            lines.isEmpty() && error == null -> item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("这个站点没有返回可播放地址，已自动换站也没找到同名片。")
+                    Chip("换线路重试") {
+                        PlayCache.clearDetail(site.key + "|" + initial.id)
+                        reloadTick++
+                    }
+                }
+            }
+            lines.isEmpty() -> item { }
             else -> {
                 if (lines.size > 1) {
                     item {
@@ -2262,10 +2423,10 @@ fun DetailScreen(
                         }
                     }
                 }
-                item { Text("选集（${lines[lineIndex].second.size}）", fontSize = 16.sp,
+                item { Text("选集（${lines[lineIndex.coerceIn(0, lines.size - 1)].second.size}）", fontSize = 16.sp,
                     fontWeight = FontWeight.Bold) }
                 item {
-                    val eps = lines[lineIndex].second
+                    val eps = lines[lineIndex.coerceIn(0, lines.size - 1)].second
                     var segment by remember(lineIndex, eps.size) { mutableIntStateOf(0) }
                     val segSize = 30
                     val segCount = (eps.size + segSize - 1) / segSize
@@ -2289,7 +2450,7 @@ fun DetailScreen(
                         ) {
                             items(shownIdx) { i ->
                                 Chip(eps[i].first) {
-                                    playEpisode(eps, i, 0, lines[lineIndex].first)
+                                    playEpisode(eps, i, 0, lines[lineIndex.coerceIn(0, lines.size - 1)].first)
                                 }
                             }
                         }

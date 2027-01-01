@@ -274,24 +274,50 @@ data class Vod(
     /** 海报防盗链 Referer（站点或字段里 @Referer= 指定的），取图时优先带 */
     val picReferer: String = ""
 ) {
-    /** Episodes grouped by playback line: line name -> [(episode name, url)] */
+    /** Episodes grouped by playback line: line name -> [(episode name, url)].
+     *  分隔符健壮解析：线路间 $$$（个别站 $$ 或换行）、集间 #（个别站
+     *  用 | 或换行）、集名与地址间 $。地址本身可能带 $/# 查询串，所以
+     *  以 http 地址起点定位、只切地址前的最后一个 $ 当集名分隔，
+     *  不再一刀切把带参地址切碎；空组不占线路名序号。 */
     fun episodeLines(): List<Pair<String, List<Pair<String, String>>>> {
         if (playUrl.isBlank()) return emptyList()
-        val lines = playFrom.split("$$$")
-        val groups = playUrl.split("$$$")
-        return groups.mapIndexed { i, group ->
-            val lineName = lines.getOrNull(i)?.trim().orEmpty().ifBlank { "线路${i + 1}" }
-            val eps = group.split("#").mapNotNull { ep ->
-                val parts = ep.split("$", limit = 2)
+        val groupSep = Regex("\\$\\$\\$|\\$\\$")
+        val lines = playFrom.split(groupSep)
+        var groups = playUrl.split(groupSep)
+        if (groups.size == 1 && playUrl.contains("\n") && lines.size > 1)
+            groups = playUrl.split("\n")
+        val urlRe = Regex("https?://[^\\s#|]+")
+        var lineIdx = 0
+        return groups.mapNotNull { group ->
+            val tokens = group.split("#", "|", "\n").map { it.trim() }
+                .filter { it.isNotBlank() }
+            val eps = tokens.mapNotNull { ep ->
+                val m = urlRe.find(ep)
                 when {
-                    parts.size == 2 && parts[1].isNotBlank() ->
-                        parts[0].trim().ifBlank { "播放" } to parts[1].trim()
-                    ep.trim().startsWith("http") -> "播放" to ep.trim()
+                    m != null -> {
+                        val before = ep.substring(0, m.range.first)
+                        val name = before.substringBeforeLast('$').trim()
+                            .ifBlank { "播放" }
+                        // 地址后可能黏着下一集名（无分隔符的脏数据）时截断
+                        name to m.value.trim().trimEnd('$')
+                    }
+                    ep.contains('$') -> {
+                        val name = ep.substringBeforeLast('$').trim()
+                        val addr = ep.substringAfterLast('$').trim()
+                        if (addr.isBlank()) null
+                        else name.ifBlank { "播放" } to addr
+                    }
                     else -> null
                 }
+            }.distinctBy { it.second }
+            if (eps.isEmpty()) null
+            else {
+                val lineName = lines.getOrNull(lineIdx)?.trim().orEmpty()
+                    .ifBlank { "线路${lineIdx + 1}" }
+                lineIdx++
+                lineName to eps
             }
-            lineName to eps
-        }.filter { it.second.isNotEmpty() }
+        }
     }
 }
 
@@ -713,6 +739,14 @@ object CmsApi {
                     } finally { pool.shutdownNow() }
                 }
             }
+            // 批量查仍无图的，逐条查详情补 vod_pic（限 6 条防拖慢列表）
+            val stillMissing = result.filter {
+                it.pic.isBlank() && details[it.id]?.pic.isNullOrBlank() && it.id.isNotBlank()
+            }.take(6)
+            for (v in stillMissing) {
+                runCatching { detail(site, v.id, spider) }.getOrNull()
+                    ?.takeIf { it.pic.isNotBlank() }?.let { details[v.id] = it }
+            }
             result = result.map { v ->
                 val d = details[v.id] ?: return@map v
                 if (d.pic.isNotBlank()) PicCache.put(site, v.id, d.pic)
@@ -758,16 +792,72 @@ object CmsApi {
     }
 
     fun detail(site: Site, vodId: String, spider: String = ""): Vod {
-        val vod = when (site.type) {
-            1 -> parseList(fetchJson(site, mapOf("ac" to "detail", "ids" to vodId)), site.api).second
-                .firstOrNull() ?: throw IllegalStateException("详情为空")
+        var vod = when (site.type) {
+            1 -> {
+                // detail 空/无播放线路时换 videolist 再查一次，不直接报废
+                var v = runCatching {
+                    parseList(fetchJson(site, mapOf("ac" to "detail", "ids" to vodId)),
+                        site.api).second.firstOrNull()
+                }.getOrNull()
+                if (v == null || v.playUrl.isBlank()) {
+                    val alt = runCatching {
+                        parseList(fetchJson(site, mapOf("ac" to "videolist", "ids" to vodId)),
+                            site.api).second.firstOrNull()
+                    }.getOrNull()
+                    if (alt != null && (v == null || alt.playUrl.isNotBlank()))
+                        v = if (v == null) alt else v.copy(
+                            playFrom = alt.playFrom, playUrl = alt.playUrl,
+                            pic = v.pic.ifBlank { alt.pic })
+                }
+                v ?: throw IllegalStateException("站点详情为空（detail/videolist 都没返回）")
+            }
             0 -> XmlCms.detail(site, vodId)
             3 -> SiteEngine.detail(site, spider, vodId)
             else -> throw UnsupportedOperationException("不支持的站点类型 type=${site.type}")
         }
+        if (vod.pic.isBlank()) PicCache.get(site, vodId)?.let { vod = vod.copy(pic = it) }
         // 详情图与首页共用同一地址并缓存：详情能显的图，首页回填同一张
         if (vod.pic.isNotBlank()) PicCache.put(site, vodId, vod.pic)
         return vod
+    }
+
+    /** 同名换站兜底：当前站详情/播放全失败时，在其他站搜同名片，
+     *  逐站查详情，第一个有播放线路的胜出。并行限流、单站短超时，
+     *  全部失败返回 null 并把原因汇总给上层显示，不白屏卡死。 */
+    fun detailFromOtherSites(sites: List<Site>, excludeKey: String, name: String,
+                             spider: String = ""): Pair<Site, Vod>? {
+        val keyword = name.trim()
+        if (keyword.isBlank()) return null
+        val pool = sites.filter { it.key != excludeKey && it.type in listOf(0, 1, 3) }
+            .take(24)
+        if (pool.isEmpty()) return null
+        val exec = java.util.concurrent.Executors.newFixedThreadPool(8)
+        try {
+            val futures = pool.map { site ->
+                exec.submit<Pair<Site, Vod>?> {
+                    runCatching {
+                        val hits = search(site, keyword, spider, timeoutMs = 8000)
+                        val hit = hits.firstOrNull {
+                            it.name.trim().equals(keyword, ignoreCase = true)
+                        } ?: hits.firstOrNull { keyword in it.name || it.name in keyword }
+                            ?: return@runCatching null
+                        val d = if (hit.playUrl.isNotBlank()) hit
+                            else detail(site, hit.id, spider)
+                        if (d.episodeLines().isEmpty()) null else site to d
+                    }.getOrNull()
+                }
+            }
+            val deadline = System.currentTimeMillis() + 25_000
+            for (f in futures) {
+                val remain = deadline - System.currentTimeMillis()
+                if (remain <= 0) break
+                val r = runCatching {
+                    f.get(remain, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }.getOrNull()
+                if (r != null) return r
+            }
+            return null
+        } finally { exec.shutdownNow() }
     }
 
     // 搜索先出结果不补海报（enrich=false）：补图是额外批量详情请求，
@@ -811,27 +901,74 @@ object CmsApi {
         }
     }
 
-    private fun isDirectMedia(u: String): Boolean {
+    fun isDirectMedia(u: String): Boolean {
         val l = u.lowercase()
         return l.contains(".m3u8") || l.contains(".mp4") || l.contains(".mkv") ||
-            l.contains(".ts") || l.contains("/hls/") || l.contains(".flv")
+            l.contains(".mov") || l.contains(".webm") || l.contains(".flv") ||
+            l.contains("/hls/") || l.contains("type=m3u8") ||
+            Regex("\\.ts(\\?|$)").containsMatchIn(l)
     }
 
+    /** 从任意文本（解析接口 JSON/HTML 播放页）里嗅探直链：处理 \\/ 转义、
+     *  &amp;、相对地址按页面根拼接。m3u8 优先，其次 mp4。 */
+    fun sniffDirect(raw: String, base: String = ""): String? {
+        val text = raw.replace("\\/", "/").replace("&amp;", "&")
+            .replace("\\u0026", "&")
+        val patterns = listOf(
+            Regex("""https?://[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*"""),
+            Regex("""https?://[^\s"'<>\\]+\.mp4[^\s"'<>\\]*"""),
+            Regex("""["']([^"'<>]+\.m3u8[^"'<>]*)["']"""),
+            Regex("""["']([^"'<>]+\.mp4[^"'<>]*)["']"""))
+        for (re in patterns) {
+            val m = re.find(text) ?: continue
+            val cand = normalizeUrl(m.groupValues.last(), base)
+            if (cand.startsWith("http") && isDirectMedia(cand)) return cand
+        }
+        return null
+    }
+
+    private fun jsonUrlField(o: JSONObject, depth: Int = 0): String {
+        if (depth > 3) return ""
+        for (k in listOf("url", "playUrl", "play_url", "link", "src", "data")) {
+            val v = o.opt(k)
+            when (v) {
+                is String -> if (v.trim().startsWith("http")) return v.trim()
+                is JSONObject -> jsonUrlField(v, depth + 1)
+                    .takeIf { it.isNotBlank() }?.let { return it }
+                is JSONArray -> for (i in 0 until v.length()) {
+                    val item = v.optJSONObject(i) ?: continue
+                    jsonUrlField(item, depth + 1)
+                        .takeIf { it.isNotBlank() }?.let { return it }
+                }
+            }
+        }
+        return ""
+    }
+
+    /** 解析接口逐个试：地址形态各异（?url= 结尾、{url} 占位、无参、
+     *  已带参数），逐形态拼；返回 JSON 嵌套 url 或 HTML 嗅探直链都收，
+     *  单个解析超时/报错只跳过、不拖死整条链。 */
     private fun tryParses(parses: List<Pair<String, String>>, id: String): String? {
         for ((_, parseUrl) in parses) {
-            val target = parseUrl + URLEncoder.encode(id, "UTF-8")
-            val raw = runCatching { Http.get(target, 10000) }.getOrNull() ?: continue
-            val json = runCatching {
-                JSONObject(ConfigParser.stripComments(raw).trim().trimStart('﻿'))
-            }.getOrNull()
-            val u = json?.let {
-                it.optString("url").ifBlank {
-                    it.optJSONObject("data")?.optString("url").orEmpty()
-                }.ifBlank { it.optString("playUrl") }
-            }?.trim().orEmpty()
-            if (u.startsWith("http")) return normalizeUrl(u)
-            Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(raw)
-                ?.let { return it.value.replace("\\/", "/") }
+            val enc = URLEncoder.encode(id, "UTF-8")
+            val targets = when {
+                "{url}" in parseUrl -> listOf(parseUrl.replace("{url}", enc))
+                parseUrl.endsWith("=") -> listOf(parseUrl + enc, parseUrl + id)
+                "?" in parseUrl -> listOf("$parseUrl&url=$enc")
+                else -> listOf("$parseUrl?url=$enc")
+            }.distinct()
+            for (target in targets) {
+                val raw = runCatching { Http.get(target, 8000) }.getOrNull() ?: continue
+                val json = runCatching {
+                    JSONObject(ConfigParser.stripComments(raw).trim().trimStart('\uFEFF'))
+                }.getOrNull()
+                val u = json?.let { jsonUrlField(it) }?.trim().orEmpty()
+                if (u.startsWith("http")) {
+                    val n = normalizeUrl(u, target)
+                    if (isDirectMedia(n)) return n
+                    sniffDirect(raw, target)?.let { return it }
+                } else sniffDirect(raw, target)?.let { return it }
+            }
         }
         return null
     }
@@ -845,12 +982,25 @@ object CmsApi {
             val url = normalizeUrl(u, site.api)
             if (isDirectMedia(url)) return url to (defaultHeaders(site) + h)
             tryParses(parses, url)?.let { return it to (defaultHeaders(site) + h) }
-            return url to (defaultHeaders(site) + h)
+            if (url.startsWith("http")) {
+                // 爬虫返回的是播放页而非直链：嗅探页面里的 m3u8/mp4
+                runCatching { Http.get(url, 8000) }.getOrNull()
+                    ?.let { sniffDirect(it, url) }
+                    ?.let { return it to (defaultHeaders(site) + h) }
+                return url to (defaultHeaders(site) + h)
+            }
+            throw IllegalStateException("爬虫没返回可播放地址，换线路重试")
         }
         if (isDirectMedia(clean)) return clean to defaultHeaders(site)
         tryParses(parses, clean)?.let { return it to defaultHeaders(site) }
-        if (clean.startsWith("http")) return clean to defaultHeaders(site)
-        throw IllegalStateException("播放地址不是直链且解析接口无结果，换线路或换站点试试")
+        if (clean.startsWith("http")) {
+            // 非直链播放页：先嗅探，嗅不到才把原地址交播放器兜底
+            runCatching { Http.get(clean, 8000) }.getOrNull()
+                ?.let { sniffDirect(it, clean) }
+                ?.let { return it to defaultHeaders(site) }
+            return clean to defaultHeaders(site)
+        }
+        throw IllegalStateException("播放地址不是直链且解析接口无结果，换线路重试")
     }
 }
 
